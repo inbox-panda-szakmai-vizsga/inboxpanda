@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       components: ${{ steps.detect.outputs.components }}
+      openapi: ${{ steps.detect.outputs.openapi }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -32,6 +33,7 @@ jobs:
           import subprocess
 
           components = ["control-plane", "tenant-plane", "control-site", "tenant-site", "demo-site"]
+          lint_openapi = True
           base, head = os.environ["BASE"], os.environ["HEAD"]
           if base != "0" * 40:
               if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
@@ -41,13 +43,18 @@ jobs:
               if ".github/workflows/ci.yml" not in paths:
                   roots = {path.partition("/")[0] for path in paths}
                   components = [name for name in components if name in roots]
+                  lint_openapi = any(path.startswith("docs/openapi/") for path in paths)
 
           print("Selected components:", ", ".join(components) or "none")
+          print("Lint OpenAPI specs:", "yes" if lint_openapi else "no")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("components=" + json.dumps(components), file=output)
+              print("openapi=" + json.dumps(lint_openapi), file=output)
 
   check:
-    name: Check ${{ matrix.component }}
+    # No matrix expression in the name: GitHub appends the component as "Check (control-plane)",
+    # and a skipped job shows "Check" instead of the unexpanded template.
+    name: Check
     needs: changes
     if: needs.changes.outputs.components != '[]'
     runs-on: ubuntu-latest
@@ -93,9 +100,30 @@ jobs:
           php artisan key:generate
           composer test
 
+  openapi:
+    name: Lint OpenAPI specs
+    needs: changes
+    if: needs.changes.outputs.openapi == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Lint docs/openapi with Redocly CLI
+        run: |
+          shopt -s nullglob
+          specs=(docs/openapi/*.yaml docs/openapi/*.yml)
+          if (( ${#specs[@]} == 0 )); then
+            echo "No OpenAPI specs in docs/openapi."
+            exit 0
+          fi
+          npx --yes @redocly/cli@2.85.0 lint --format=github-actions "${specs[@]}"
+
   result:
     name: CI passed
-    needs: [changes, check]
+    needs: [changes, check, openapi]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -104,11 +132,18 @@ jobs:
           DETECTION: ${{ needs.changes.result }}
           COMPONENTS: ${{ needs.changes.outputs.components }}
           CHECKS: ${{ needs.check.result }}
+          OPENAPI: ${{ needs.changes.outputs.openapi }}
+          OPENAPI_LINT: ${{ needs.openapi.result }}
         run: |
-          echo "Detection: $DETECTION | Components: $COMPONENTS | Checks: $CHECKS"
+          echo "Detection: $DETECTION | Components: $COMPONENTS | Checks: $CHECKS | OpenAPI: $OPENAPI | OpenAPI lint: $OPENAPI_LINT"
           [[ "$DETECTION" == success ]]
           if [[ "$COMPONENTS" == '[]' ]]; then
             [[ "$CHECKS" == skipped ]]
           else
             [[ "$CHECKS" == success ]]
+          fi
+          if [[ "$OPENAPI" == true ]]; then
+            [[ "$OPENAPI_LINT" == success ]]
+          else
+            [[ "$OPENAPI_LINT" == skipped ]]
           fi
