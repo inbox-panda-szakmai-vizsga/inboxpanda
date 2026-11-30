@@ -5,9 +5,16 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Manual run: checks every component and rebuilds every image (pushed when run on main).
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new push to a PR cancels its outdated run. Runs on main all finish (one group per run).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   changes:
@@ -15,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       components: ${{ steps.detect.outputs.components }}
+      images: ${{ steps.detect.outputs.images }}
       openapi: ${{ steps.detect.outputs.openapi }}
     steps:
       - uses: actions/checkout@v7
@@ -32,23 +40,60 @@ jobs:
           import os
           import subprocess
 
-          components = ["control-plane", "tenant-plane", "control-site", "tenant-site", "demo-site"]
-          lint_openapi = True
+          # Component directory -> its deployment/<name>.Dockerfile
+          DOCKERFILES = {
+              "control-plane": "laravel",
+              "tenant-plane": "laravel",
+              "control-site": "nuxt",
+              "tenant-site": "nuxt",
+              "demo-site": "vite",
+          }
+          event = os.environ["GITHUB_EVENT_NAME"]
           base, head = os.environ["BASE"], os.environ["HEAD"]
-          if base != "0" * 40:
-              if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
-                  base = subprocess.check_output(["git", "merge-base", base, head], text=True).strip()
-              diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, head])
-              paths = set(os.fsdecode(diff).split("\0"))
-              if ".github/workflows/ci.yml" not in paths:
-                  roots = {path.partition("/")[0] for path in paths}
-                  components = [name for name in components if name in roots]
-                  lint_openapi = any(path.startswith("docs/openapi/") for path in paths)
+
+          paths = None  # None: check everything
+          if event in ("push", "pull_request") and base and base != "0" * 40:
+              try:
+                  if event == "pull_request":
+                      base = subprocess.check_output(["git", "merge-base", base, head], text=True).strip()
+                  diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, head])
+                  paths = set(os.fsdecode(diff).split("\0")) - {""}
+              except subprocess.CalledProcessError:
+                  # e.g. a force push: the previous head is no longer in the history
+                  print(f"::warning::Cannot diff {base}..{head}, checking every component.")
+          if paths is not None and any(path.startswith(".github/") for path in paths):
+              paths = None
+
+          existing = [name for name in DOCKERFILES if os.path.isdir(name)]
+          if paths is None:
+              components = existing
+              lint_openapi = True
+          else:
+              roots = {path.partition("/")[0] for path in paths}
+              components = [name for name in existing if name in roots]
+              lint_openapi = any(path.startswith("docs/openapi/") for path in paths)
+
+          if event == "pull_request":
+              # Build (without pushing) the images whose source or Dockerfile changed.
+              changed_dockerfiles = {
+                  dockerfile
+                  for dockerfile in DOCKERFILES.values()
+                  if paths is None or any(path.startswith(f"deployment/{dockerfile}.Dockerfile") for path in paths)
+              }
+              image_components = [
+                  name for name in existing if name in components or DOCKERFILES[name] in changed_dockerfiles
+              ]
+          else:
+              # main gets every image with the same tags, so one IMAGE_TAG selects a consistent set.
+              image_components = existing
+          images = [{"component": name, "dockerfile": DOCKERFILES[name]} for name in image_components]
 
           print("Selected components:", ", ".join(components) or "none")
+          print("Selected images:", ", ".join(image_components) or "none")
           print("Lint OpenAPI specs:", "yes" if lint_openapi else "no")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("components=" + json.dumps(components), file=output)
+              print("images=" + json.dumps(images), file=output)
               print("openapi=" + json.dumps(lint_openapi), file=output)
 
   check:
@@ -58,6 +103,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.components != '[]'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -67,16 +113,17 @@ jobs:
         working-directory: ${{ matrix.component }}
     steps:
       - uses: actions/checkout@v7
+      # Keep the Node and PHP versions in sync with the ARGs in deployment/*.Dockerfile.
       - uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: '26'
           cache: npm
           cache-dependency-path: ${{ matrix.component }}/package-lock.json
 
       - uses: shivammathur/setup-php@v2
         if: endsWith(matrix.component, '-plane')
         with:
-          php-version: '8.4'
+          php-version: '8.5'
           extensions: pdo_sqlite, mbstring
           tools: composer:v2
           coverage: none
@@ -105,11 +152,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.openapi == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
-          node-version: '24'
+          node-version: '26'
 
       - name: Lint docs/openapi with Redocly CLI
         run: |
@@ -121,9 +169,65 @@ jobs:
           fi
           npx --yes @redocly/cli@2.85.0 lint --format=github-actions "${specs[@]}"
 
+  images:
+    # Builds the images used by deployment/compose.yml. They are pushed to GHCR only from main,
+    # and only after every selected check passed, tagged `latest` and `sha-<short commit>`.
+    name: Image
+    needs: [changes, check, openapi]
+    if: >-
+      always()
+      && needs.changes.result == 'success'
+      && needs.changes.outputs.images != '[]'
+      && contains(fromJSON('["success", "skipped"]'), needs.check.result)
+      && contains(fromJSON('["success", "skipped"]'), needs.openapi.result)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.images) }}
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.component }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+
+      - name: Build ${{ matrix.component }}
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.component }}
+          file: deployment/${{ matrix.dockerfile }}.Dockerfile
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+
   result:
     name: CI passed
-    needs: [changes, check, openapi]
+    needs: [changes, check, openapi, images]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -134,8 +238,11 @@ jobs:
           CHECKS: ${{ needs.check.result }}
           OPENAPI: ${{ needs.changes.outputs.openapi }}
           OPENAPI_LINT: ${{ needs.openapi.result }}
+          IMAGES: ${{ needs.changes.outputs.images }}
+          IMAGE_BUILDS: ${{ needs.images.result }}
         run: |
           echo "Detection: $DETECTION | Components: $COMPONENTS | Checks: $CHECKS | OpenAPI: $OPENAPI | OpenAPI lint: $OPENAPI_LINT"
+          echo "Images: $IMAGES | Image builds: $IMAGE_BUILDS"
           [[ "$DETECTION" == success ]]
           if [[ "$COMPONENTS" == '[]' ]]; then
             [[ "$CHECKS" == skipped ]]
@@ -146,4 +253,9 @@ jobs:
             [[ "$OPENAPI_LINT" == success ]]
           else
             [[ "$OPENAPI_LINT" == skipped ]]
+          fi
+          if [[ "$IMAGES" == '[]' ]]; then
+            [[ "$IMAGE_BUILDS" == skipped ]]
+          else
+            [[ "$IMAGE_BUILDS" == success ]]
           fi
