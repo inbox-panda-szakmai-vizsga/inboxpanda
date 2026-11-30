@@ -1,0 +1,49 @@
+# VCS / editors
+.git
+.gitattributes
+.gitignore
+.editorconfig
+.idea
+.vscode
+.zed
+.cursor
+.codex
+.claude
+.mcp.json
+
+# Secrets and local env
+.env
+.env.*
+!.env.example
+auth.json
+
+# Installed or built inside the image
+vendor
+node_modules
+public/build
+public/hot
+public/storage
+public/fonts-manifest.dev.json
+
+# Runtime state
+storage/*.key
+storage/pail
+storage/logs/*
+storage/app/*
+storage/framework/cache/*
+storage/framework/sessions/*
+storage/framework/views/*
+storage/framework/testing
+bootstrap/cache/*.php
+
+# Dev tooling and docs
+tests
+phpunit.xml
+.phpunit.cache
+.phpunit.result.cache
+AGENTS.md
+CLAUDE.md
+README.md
+boost.json
+*.log
+Dockerfile

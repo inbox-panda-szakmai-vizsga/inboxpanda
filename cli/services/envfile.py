@@ -1,5 +1,6 @@
 """Just enough .env handling for KEY=VALUE files; keeps comments and line order."""
 
+import os
 from pathlib import Path
 
 
@@ -17,6 +18,13 @@ def read(path: Path) -> dict[str, str]:
             value = value[1:-1]
         values[key.strip()] = value
     return values
+
+
+def create(path: Path, text: str) -> None:
+    """Write a new env file only its owner can read, since it holds secrets. Fails if it already exists."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(text)
 
 
 def update(path: Path, values: dict[str, str]) -> None:

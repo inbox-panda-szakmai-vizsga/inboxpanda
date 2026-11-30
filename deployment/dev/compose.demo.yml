@@ -1,0 +1,19 @@
+
+# Dev override for demo-site: the Vite dev server on the mounted source
+# (uses your host node_modules) instead of the built nginx image.
+#
+# Relative paths resolve from deployment/ (the project directory), not dev/.
+
+services:
+  demo-site:
+    build: !reset null
+    image: node:24-slim
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /app
+    command: npm run dev -- --host 0.0.0.0 --port 5173 --strictPort
+    environment:
+      NODE_ENV: development
+    volumes:
+      - ../demo-site:/app
+    ports:
+      - "127.0.0.1:5173:5173"

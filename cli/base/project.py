@@ -35,7 +35,7 @@ class BaseProject(ProjectBase):
     def up_command(
         self, detach: Annotated[bool, typer.Option("--detach", "-d", help="Run in the background.")] = False
     ):
-        """Start this project's services (postgres and redis start with them)."""
+        """Start this project's services (postgres, redis and mailpit start with them)."""
         self.compose("up", *(["--detach"] if detach else []), *self.compose_services)
 
     def logs_command(

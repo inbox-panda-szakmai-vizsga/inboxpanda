@@ -1,5 +1,6 @@
 
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -13,10 +14,15 @@ from base._base import BaseTyper, echo
 from base.laravel import LaravelBase
 from base.project import BaseProject, report
 from base.vue import VueBase
+from base.ci import CICommands
 from config import DEPLOYMENT_DIR
 from control import ControlProject
 from services import envfile, process
 from tenant import TenantProject
+from dotenv import load_dotenv
+
+
+load_dotenv()
 
 if not os.environ.get("FROM_CLI"):
     print("You need to run this script using the dedicated entrypoint!")
@@ -35,6 +41,10 @@ class CLI(BaseTyper):
         super().__init__(name=executor.name)
         self.control = ControlProject()
         self.tenant = TenantProject()
+
+        self.ci = CICommands(control=self.control, tenant=self.tenant)
+        self.add_typer(self.ci)
+    
         self.projects: list[BaseProject] = [self.control, self.tenant]
         for project in self.projects:
             self.add_typer(project)
@@ -80,6 +90,40 @@ class CLI(BaseTyper):
 
         echo("repo", f"Setup done. Start the stack with `{executor.name} up`.")
 
+    def prod_env_command(self):
+        """Create deployment/.env and the planes' *.prod.env files, generating the secrets. Keeps values already set."""
+        self.require_env("STAGING", "PROD", action="write the prod env files")
+
+        env_path = DEPLOYMENT_DIR / ".env"
+        example_path = DEPLOYMENT_DIR / ".env.example"
+        created = not env_path.exists()
+        current = envfile.read(example_path if created else env_path)
+
+        # Ask everything before writing, so an aborted prompt leaves no half-filled file behind.
+        values: dict[str, str] = {}
+        if created:
+            values["DB_PASSWORD"] = secrets.token_urlsafe(24)
+        if created or not current.get("DOMAIN"):
+            values["DOMAIN"] = typer.prompt(
+                "Domain (tenants get its subdomains)", default=current.get("DOMAIN") or None, value_proc=_domain
+            )
+        if not current.get("CLOUDFLARE_TUNNEL_TOKEN"):
+            values["CLOUDFLARE_TUNNEL_TOKEN"] = typer.prompt("Cloudflare tunnel token", hide_input=True).strip()
+
+        if created:
+            envfile.create(env_path, example_path.read_text(encoding="utf-8"))
+        if values:
+            envfile.update(env_path, values)
+            echo("deployment", f"{'created' if created else 'filled in'} .env: {', '.join(values)}")
+        else:
+            echo("deployment", ".env already there, leaving it as it is")
+
+        domain = values.get("DOMAIN") or current["DOMAIN"]
+        for plane in self.planes:
+            plane.setup_prod_env(domain)
+
+        echo("repo", f"Prod env files ready. Start the stack with `{executor.name} up`.")
+
     def up_command(
         self,
         targets: Targets = None,
@@ -90,12 +134,12 @@ class CLI(BaseTyper):
 
     def down_command(
         self,
-        volumes: Annotated[bool, typer.Option("--volumes", "-v", help="Also delete the database and redis volumes.")] = False,
+        volumes: Annotated[bool, typer.Option("--volumes", "-v", help="Also delete the database, redis and mailpit volumes.")] = False,
     ):
         """Stop and remove the stack's containers."""
         if volumes:
             self.require_env("DEV", "STAGING", action="delete the volumes")
-            typer.confirm("Delete the postgres and redis volumes with all their data?", abort=True)
+            typer.confirm("Delete the postgres, redis and mailpit volumes with all their data?", abort=True)
         self.compose("down", *(["--volumes"] if volumes else []))
 
     def ps_command(self):
@@ -176,6 +220,17 @@ class CLI(BaseTyper):
 
         if problems:
             raise typer.Exit(1)
+
+    def debug_command(self):
+        self.require_env("STAGING", action="debug")
+        typer.echo("ok")
+
+
+def _domain(value: str) -> str:
+    domain = value.strip().lower()
+    if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", domain):
+        raise typer.BadParameter(f"{value!r} isn't a bare domain like inboxpanda.site")
+    return domain
 
 
 def _port_free(host: str, port: int) -> bool:

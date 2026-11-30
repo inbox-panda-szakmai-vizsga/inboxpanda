@@ -1,3 +1,5 @@
+import base64
+import secrets
 import xml.etree.ElementTree as ET
 from typing import TYPE_CHECKING
 
@@ -6,6 +8,11 @@ from ._base import BaseService
 
 if TYPE_CHECKING:  # base.laravel imports this module, so a runtime import would be circular
     from base.laravel import LaravelBase
+
+
+def generate_app_key() -> str:
+    """The APP_KEY `artisan key:generate` writes for the default AES-256-CBC cipher, without a container."""
+    return "base64:" + base64.b64encode(secrets.token_bytes(32)).decode()
 
 
 class LaravelService(BaseService):
