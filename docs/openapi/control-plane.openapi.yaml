@@ -1,0 +1,1266 @@
+openapi: 3.1.0
+info:
+  title: InboxPanda control-plane API
+  version: 0.1.0
+  summary: Az InboxPanda SaaS-üzemeltetési backendje.
+  description: |
+    A `control-plane` Laravel REST API tervezett szerződése. Ez a backend tartja nyilván az előfizető vállalkozásokat (tenantokat), egyedül ez a komponens kommunikál a Stripe-pal, és ez szolgáltat adatot az üzemeltetői statisztikákhoz.
+
+    A projekt tervezési fázisban van, ezért ez a dokumentum a megvalósítás előtti szerződés. Ha a megvalósítás eltér tőle, a specet is frissíteni kell.
+
+    ## Hívók és hitelesítés
+
+    | Hívó | Útvonalak | Hitelesítés |
+    | --- | --- | --- |
+    | A `control-site` nyilvános oldala (`inboxpanda.site`) | `/plans`, `/subdomain-availability`, `/signups` | nincs |
+    | A `control-site` üzemeltetői felülete (`inboxpanda.site/admin`) | `/auth/*`, `/admin/*` | `operatorSession` |
+    | Stripe | `/webhooks/stripe` | `stripeSignature` |
+    | `tenant-plane` | `/internal/*` | `serviceToken` |
+
+    ## Előfizetés és automatikus aktiválás
+
+    1. A tulajdonos a `control-site` regisztrációs űrlapján megadja a vállalkozás nevét, az aldomaint, a saját nevét és e-mail-címét, valamint a számlázási időszakot (`POST /signups`).
+    2. A `control-plane` `pending_payment` állapotú előfizetőt hoz létre, lefoglalja az aldomaint, és `subscription` módú Stripe Checkout Sessiont indít. A felület a válaszban kapott `checkout_url` címre irányítja a tulajdonost.
+    3. A tulajdonos a Stripe sandbox fizetési oldalán tesztkártyával fizet. A Stripe visszairányítja a `control-site` sikeroldalára, amely addig kérdezi a `GET /signups/{signup}` végpontot, amíg az állapot `active` nem lesz.
+    4. A `POST /webhooks/stripe` ellenőrzi az aláírást, a Stripe-eseményazonosító alapján egyszer tárolja el az eseményt, majd a queue workerre bízza a feldolgozást. Az első `invoice.paid` esemény és az aktív előfizetés után a feldolgozó meghívja a `tenant-plane` `PUT /internal/workspaces/{workspace}` végpontját. Ez létrehozza a munkaterületet, és meghívót küld a tulajdonosnak a jelszava beállításához.
+    5. Megújításkor (`invoice.paid`), sikertelen fizetéskor (`invoice.payment_failed`), módosításkor (`customer.subscription.updated`) és megszűnéskor (`customer.subscription.deleted`) a feldolgozó a Stripe-előfizetés aktuális állapota alapján frissíti a nyilvántartást. Az új állapotot ugyanezzel a belső hívással továbbítja a `tenant-plane` felé.
+
+    ## Konvenciók
+
+    - Az útvonalak a `/api/v1` előtag alatt érhetők el. Kivétel a Sanctum `/sanctum/csrf-cookie` végpontja.
+    - Az azonosítók kisbetűs ULID-ek (Laravel `HasUlids`).
+    - Az időpontok ISO 8601 formátumúak, UTC időzónában.
+    - A pénzösszegek a Stripe szerinti legkisebb pénzegységben, egész számként szerepelnek. A pénznem kisbetűs ISO 4217 kód.
+    - Az egyedi erőforrás a `data` kulcs alatt érkezik (Laravel API Resource). A lapozott listák `data`, `links` és `meta` kulcsot tartalmaznak.
+    - Hiba esetén a törzs `{ "message": "..." }`, üzleti hibánál `code` mezővel. Validációs hibánál (422) az `errors` mezőnként sorolja fel a hibaüzeneteket.
+servers:
+  - url: https://inboxpanda.site/api/v1
+    description: Éles környezet. A reverse proxy az `/api` útvonalat a `control-plane`-re, a többit a `control-site`-ra irányítja.
+  - url: http://localhost:8000/api/v1
+    description: Helyi fejlesztés
+security:
+  - operatorSession: []
+tags:
+  - name: Regisztráció
+    description: A nyilvános landing oldal árazása és az önkiszolgáló előfizetés indítása.
+  - name: Stripe webhook
+    description: A Stripe által küldött fizetési és előfizetési események fogadása.
+  - name: Üzemeltetői hitelesítés
+    description: Az InboxPanda üzemeltetőinek belépése az `inboxpanda.site/admin` felületre.
+  - name: Előfizetők
+    description: Az előfizető vállalkozások, az előfizetéseik és a számláik áttekintése.
+  - name: Statisztika
+    description: Üzemeltetői statisztikák az előfizetésekről és a szolgáltatás használatáról.
+  - name: Belső API
+    description: Szolgáltatások közötti hívások. Csak a belső hálózatról érhető el.
+
+paths:
+  /plans:
+    get:
+      tags: [Regisztráció]
+      operationId: listPlans
+      summary: Választható előfizetési csomagok
+      description: >-
+        A landing oldal árazási blokkja és a regisztrációs űrlap ebből jeleníti meg a havi és az éves díjat.
+        Az árakat a konfigurált Stripe Price azonosítók alapján adja vissza.
+      security: []
+      responses:
+        '200':
+          description: A választható csomagok.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Plan'
+
+  /subdomain-availability:
+    get:
+      tags: [Regisztráció]
+      operationId: checkSubdomainAvailability
+      summary: Aldomain szabad-e
+      description: >-
+        A regisztrációs űrlap gépelés közben ellenőrzi, hogy a választott aldomain érvényes, nem foglalt
+        és nem fenntartott-e (például `www`, `admin`, `api`, `hooks`, `mail`). A végleges ellenőrzést
+        a `POST /signups` is elvégzi.
+      security: []
+      parameters:
+        - name: subdomain
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 63
+            examples: [akos60]
+      responses:
+        '200':
+          description: Az ellenőrzés eredménye.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/SubdomainAvailability'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /signups:
+    post:
+      tags: [Regisztráció]
+      operationId: createSignup
+      summary: Előfizetés indítása
+      description: >-
+        Létrehozza a `pending_payment` állapotú előfizetőt, lefoglalja az aldomaint a Checkout Session
+        lejártáig (30 perc), és Stripe Checkout Sessiont indít a választott számlázási időszakkal.
+        A felület a `checkout_url` címre irányítja a tulajdonost. Sikeres fizetés után a Stripe a
+        `control-site` sikeroldalára irányít vissza, és átadja a `signup` azonosítót.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SignupRequest'
+      responses:
+        '201':
+          description: A regisztráció létrejött, a fizetés a Stripe oldalán folytatódik.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Signup'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '502':
+          $ref: '#/components/responses/StripeUnavailable'
+
+  /signups/{signup}:
+    parameters:
+      - name: signup
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Ulid'
+    get:
+      tags: [Regisztráció]
+      operationId: getSignup
+      summary: Regisztráció állapota
+      description: >-
+        A sikeroldal ezzel követi, hogy a Stripe visszaigazolta-e a fizetést, és elkészült-e a munkaterület.
+        Javasolt lekérdezési gyakoriság 2 másodperc. `active` állapotban az `admin_url` a munkaterület
+        adminfelületére mutat. A tulajdonos a jelszava beállításához meghívót kap e-mailben.
+      security: []
+      responses:
+        '200':
+          description: A regisztráció aktuális állapota.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Signup'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /webhooks/stripe:
+    post:
+      tags: [Stripe webhook]
+      operationId: receiveStripeWebhook
+      summary: Stripe-esemény fogadása
+      description: |
+        A Stripe ide küldi az előfizetési és fizetési eseményeket. A végpont:
+
+        1. a nyers kéréstörzs és a `Stripe-Signature` fejléc alapján ellenőrzi az aláírást,
+        2. a Stripe-eseményazonosító (`id`) egyedi kulcsával eltárolja az eseményt, így az ismételten kézbesített esemény nem fut le kétszer,
+        3. a feldolgozást a queue workerre bízza, és azonnal 200-zal válaszol.
+
+        Feldolgozott eseménytípusok:
+
+        | Esemény | Hatás |
+        | --- | --- |
+        | `checkout.session.completed` | Az előfizetőhöz kapcsolja a Stripe customer és subscription azonosítóját. |
+        | `checkout.session.expired` | A regisztráció `expired` lesz, az aldomain felszabadul. |
+        | `invoice.paid` | Az első fizetés után aktiválja az előfizetőt, és létrehozza a munkaterületet. Megújításkor frissíti az időszak végét és a számlát. |
+        | `invoice.payment_failed` | Az előfizető `past_due` állapotba kerül. |
+        | `customer.subscription.updated` | Szinkronizálja az előfizetés állapotát, időszakát és a lemondási szándékot. |
+        | `customer.subscription.deleted` | Az előfizető `canceled` állapotba kerül, a munkaterület felfüggesztődik. |
+
+        A feldolgozó mindig a Stripe-előfizetés aktuális állapotát kérdezi le, nem az esemény sorrendjére hagyatkozik. Más eseménytípusokat `ignored` állapottal naplóz.
+      security:
+        - stripeSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StripeWebhookEvent'
+      responses:
+        '200':
+          description: Az esemény eltárolva, vagy már korábban megérkezett.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received]
+                properties:
+                  received:
+                    type: boolean
+                    const: true
+        '400':
+          description: Hiányzó vagy érvénytelen aláírás, illetve értelmezhetetlen törzs. A Stripe újrapróbálja a kézbesítést.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /sanctum/csrf-cookie:
+    servers:
+      - url: https://inboxpanda.site
+      - url: http://localhost:8000
+    get:
+      tags: [Üzemeltetői hitelesítés]
+      operationId: getOperatorCsrfCookie
+      summary: CSRF-süti lekérése
+      description: >-
+        A Sanctum SPA-hitelesítés első lépése. Beállítja az `XSRF-TOKEN` sütit, amelynek értékét a
+        felület minden állapotmódosító kérésben `X-XSRF-TOKEN` fejlécként visszaküldi.
+      security: []
+      responses:
+        '204':
+          description: A süti beállítva.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+
+  /auth/login:
+    post:
+      tags: [Üzemeltetői hitelesítés]
+      operationId: loginOperator
+      summary: Üzemeltető belépése
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Sikeres belépés. A munkamenet-süti beállítva.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Operator'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /auth/logout:
+    post:
+      tags: [Üzemeltetői hitelesítés]
+      operationId: logoutOperator
+      summary: Kilépés
+      responses:
+        '204':
+          description: A munkamenet megszűnt.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /auth/user:
+    get:
+      tags: [Üzemeltetői hitelesítés]
+      operationId: getCurrentOperator
+      summary: A belépett üzemeltető
+      responses:
+        '200':
+          description: A belépett üzemeltető adatai.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Operator'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /admin/tenants:
+    get:
+      tags: [Előfizetők]
+      operationId: listTenants
+      summary: Előfizető vállalkozások listája
+      parameters:
+        - name: status
+          in: query
+          description: Szűrés állapotra. Több érték vesszővel elválasztva adható meg.
+          style: form
+          explode: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/TenantStatus'
+        - name: billing_interval
+          in: query
+          schema:
+            $ref: '#/components/schemas/BillingInterval'
+        - name: q
+          in: query
+          description: Keresés a vállalkozás nevében, az aldomainben és a tulajdonos e-mail-címében.
+          schema:
+            type: string
+            maxLength: 100
+        - name: sort
+          in: query
+          description: Rendezési mező. A `-` előtag csökkenő sorrendet jelent.
+          schema:
+            type: string
+            enum: [name, -name, created_at, -created_at, current_period_end, -current_period_end]
+            default: -created_at
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: Az előfizetők lapozott listája.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Tenant'
+                  links:
+                    $ref: '#/components/schemas/PaginationLinks'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /admin/tenants/{tenant}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Előfizetők]
+      operationId: getTenant
+      summary: Előfizető részletei
+      description: Az előfizetés, a munkaterület-létrehozás állapota és az utolsó 30 nap használati adatai.
+      responses:
+        '200':
+          description: Az előfizető adatai.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TenantDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /admin/tenants/{tenant}/invoices:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Előfizetők]
+      operationId: listTenantInvoices
+      summary: Az előfizető számlái
+      description: A Stripe-eseményekből rögzített számlák, a legújabb elöl.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: A számlák lapozott listája.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Invoice'
+                  links:
+                    $ref: '#/components/schemas/PaginationLinks'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /admin/tenants/{tenant}/provisioning/retry:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    post:
+      tags: [Előfizetők]
+      operationId: retryTenantProvisioning
+      summary: Munkaterület-szinkron újrapróbálása
+      description: >-
+        Újra sorba teszi a `tenant-plane` felé küldött `PUT /internal/workspaces/{workspace}` hívást,
+        ha a korábbi kísérlet sikertelen volt (`provisioning.status = failed`). A hívás idempotens,
+        ezért egy már létező munkaterületet csak frissít.
+      responses:
+        '202':
+          description: Az újrapróbálás sorba került.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TenantDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Az előfizető még nem fizetett, ezért nincs mit szinkronizálni (`code = tenant_not_paid`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /admin/stripe-events:
+    get:
+      tags: [Előfizetők]
+      operationId: listStripeEvents
+      summary: Beérkezett Stripe-események
+      description: A webhooknapló hibakereséshez. Megmutatja, melyik esemény mikor érkezett, és hogyan dolgozta fel a rendszer.
+      parameters:
+        - name: tenant_id
+          in: query
+          schema:
+            $ref: '#/components/schemas/Ulid'
+        - name: type
+          in: query
+          description: Stripe-eseménytípus, például `invoice.paid`.
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/StripeEventStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: Az események lapozott listája, a legújabb elöl.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/StripeEventLog'
+                  links:
+                    $ref: '#/components/schemas/PaginationLinks'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /admin/statistics/overview:
+    get:
+      tags: [Statisztika]
+      operationId: getStatisticsOverview
+      summary: Üzemeltetői áttekintő
+      description: >-
+        Az adminfelület kezdőlapjának összesítései. A használati adatok a `tenant-plane` napi
+        összesítéseiből származnak, amelyeket egy ütemezett feladat a `GET /internal/usage` végpontról tölt le.
+      responses:
+        '200':
+          description: Az összesítések.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StatisticsOverview'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /admin/statistics/usage:
+    get:
+      tags: [Statisztika]
+      operationId: getUsageStatistics
+      summary: Használat napi bontásban
+      description: Jegyek és üzenetek napi idősora az összes előfizetőre vagy egy kiválasztottra.
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          required: true
+          description: Legfeljebb 366 nappal a `from` után.
+          schema:
+            type: string
+            format: date
+        - name: tenant_id
+          in: query
+          schema:
+            $ref: '#/components/schemas/Ulid'
+      responses:
+        '200':
+          description: A használati idősor.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/UsageStatistics'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /internal/tenants/{tenant}/billing-portal-sessions:
+    servers:
+      - url: http://control-plane.internal/api/v1
+        description: Belső hálózat
+      - url: http://localhost:8000/api/v1
+        description: Helyi fejlesztés
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    post:
+      tags: [Belső API]
+      operationId: createBillingPortalSession
+      summary: Stripe ügyfélportál-munkamenet
+      description: >-
+        A `tenant-plane` hívja, amikor a vállalkozás adminisztrátora fizetési módot váltana, számlát nézne
+        vagy lemondaná az előfizetést. A `control-plane` Stripe Billing Portal Sessiont hoz létre az előfizető
+        Stripe customer azonosítójával, és visszaadja a rövid ideig érvényes URL-t.
+      security:
+        - serviceToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BillingPortalSessionRequest'
+      responses:
+        '201':
+          description: A munkamenet létrejött.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/BillingPortalSession'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Az előfizetőhöz még nem tartozik Stripe customer (`code = tenant_not_paid`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '502':
+          $ref: '#/components/responses/StripeUnavailable'
+
+components:
+  securitySchemes:
+    operatorSession:
+      type: apiKey
+      in: cookie
+      name: inboxpanda_control_session
+      description: >-
+        Laravel Sanctum SPA-hitelesítés. A süti csak az `inboxpanda.site` hosztra érvényes
+        (`SESSION_DOMAIN` üres), így a vállalkozások aldomainjein nem használható. Állapotmódosító
+        kéréseknél az `X-XSRF-TOKEN` fejléc is kötelező, hiánya esetén a válasz 419.
+    stripeSignature:
+      type: apiKey
+      in: header
+      name: Stripe-Signature
+      description: >-
+        A Stripe által a webhook titkos kulcsával (`STRIPE_WEBHOOK_SECRET`) képzett aláírás. A Stripe
+        hivatalos PHP SDK-jának `Webhook::constructEvent` metódusa ellenőrzi a nyers kéréstörzsön.
+    serviceToken:
+      type: http
+      scheme: bearer
+      description: >-
+        Szolgáltatások közötti statikus token (`TENANT_PLANE_SERVICE_TOKEN`). Csak a belső hálózatról
+        érkező kéréseket fogadjuk el.
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PerPage:
+      name: per_page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    TenantId:
+      name: tenant
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Ulid'
+
+  responses:
+    Unauthenticated:
+      description: Hiányzó vagy érvénytelen hitelesítés.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            message: Unauthenticated.
+    NotFound:
+      description: A kért erőforrás nem létezik.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ValidationFailed:
+      description: Érvénytelen kérés.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ValidationError'
+    TooManyRequests:
+      description: Túl sok kérés. A `Retry-After` fejléc mutatja, hány másodperc múlva lehet újrapróbálni.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    StripeUnavailable:
+      description: A Stripe API hívása sikertelen volt (`code = stripe_unavailable`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Ulid:
+      type: string
+      pattern: '^[0-9a-hjkmnp-tv-z]{26}$'
+      examples: [01jdq8z3v6k4n2r7t9w1x5y8ab]
+
+    Money:
+      type: object
+      required: [amount, currency]
+      properties:
+        amount:
+          type: integer
+          description: Összeg a pénznem legkisebb egységében, a Stripe konvenciója szerint.
+          examples: [999000]
+        currency:
+          type: string
+          pattern: '^[a-z]{3}$'
+          examples: [huf]
+
+    BillingInterval:
+      type: string
+      enum: [month, year]
+      description: '`month`: havi, `year`: éves számlázás.'
+
+    Plan:
+      type: object
+      required: [billing_interval, price]
+      properties:
+        billing_interval:
+          $ref: '#/components/schemas/BillingInterval'
+        price:
+          $ref: '#/components/schemas/Money'
+
+    SubdomainAvailability:
+      type: object
+      required: [subdomain, available, reason]
+      properties:
+        subdomain:
+          type: string
+          examples: [akos60]
+        available:
+          type: boolean
+        reason:
+          type: [string, 'null']
+          enum: [invalid, reserved, taken, null]
+          description: Miért nem választható. Szabad aldomainnél `null`.
+
+    SignupRequest:
+      type: object
+      required: [company_name, subdomain, owner_name, owner_email, billing_interval, accept_terms]
+      properties:
+        company_name:
+          type: string
+          minLength: 2
+          maxLength: 120
+          examples: [Akos60 Panzió]
+        subdomain:
+          type: string
+          description: >-
+            Kisbetűk, számjegyek és kötőjel, 3–63 karakter, nem kezdődhet és nem végződhet kötőjellel.
+            Egyedinek kell lennie, és nem lehet fenntartott név.
+          pattern: '^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$'
+          examples: [akos60]
+        owner_name:
+          type: string
+          maxLength: 120
+          examples: [Kovács Anna]
+        owner_email:
+          type: string
+          format: email
+          maxLength: 254
+          examples: [tulajdonos@example.com]
+        billing_interval:
+          $ref: '#/components/schemas/BillingInterval'
+        accept_terms:
+          type: boolean
+          const: true
+          description: Az ÁSZF és az adatkezelési tájékoztató elfogadása.
+
+    SignupStatus:
+      type: string
+      enum: [pending_payment, activating, active, expired]
+      description: |
+        - `pending_payment`: a Checkout Session nyitva van, fizetésre vár.
+        - `activating`: a fizetés megérkezett, a munkaterület létrehozása folyamatban van.
+        - `active`: a munkaterület elkészült, a tulajdonos megkapta a meghívót.
+        - `expired`: a Checkout Session fizetés nélkül lejárt, az aldomain felszabadult.
+
+    Signup:
+      type: object
+      required: [id, status, company_name, subdomain, checkout_url, checkout_expires_at, admin_url, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        status:
+          $ref: '#/components/schemas/SignupStatus'
+        company_name:
+          type: string
+        subdomain:
+          type: string
+        checkout_url:
+          type: [string, 'null']
+          format: uri
+          description: '`pending_payment` állapotban a Stripe Checkout oldal címe, egyébként `null`.'
+        checkout_expires_at:
+          type: [string, 'null']
+          format: date-time
+        admin_url:
+          type: [string, 'null']
+          format: uri
+          description: '`active` állapotban a munkaterület adminfelülete, egyébként `null`.'
+          examples: ['https://akos60.inboxpanda.site/admin']
+        created_at:
+          type: string
+          format: date-time
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+        remember:
+          type: boolean
+          default: false
+
+    Operator:
+      type: object
+      required: [id, name, email, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        created_at:
+          type: string
+          format: date-time
+
+    TenantStatus:
+      type: string
+      enum: [pending_payment, active, past_due, canceled, expired]
+      description: |
+        - `pending_payment`: regisztrált, de még nem fizetett.
+        - `active`: van aktív, kifizetett előfizetése.
+        - `past_due`: a legutóbbi fizetés sikertelen volt. A munkaterület használható, a Stripe újrapróbálja a terhelést.
+        - `canceled`: az előfizetés megszűnt, a munkaterület fel van függesztve.
+        - `expired`: a regisztráció fizetés nélkül lejárt.
+
+    StripeSubscriptionStatus:
+      type: string
+      enum: [incomplete, incomplete_expired, trialing, active, past_due, canceled, unpaid, paused]
+      description: A Stripe Subscription objektum `status` mezője változtatás nélkül.
+
+    Subscription:
+      type: object
+      required:
+        - stripe_customer_id
+        - stripe_subscription_id
+        - status
+        - billing_interval
+        - price
+        - current_period_start
+        - current_period_end
+        - cancel_at_period_end
+        - canceled_at
+        - ended_at
+      properties:
+        stripe_customer_id:
+          type: string
+          examples: [cus_QxY1234567890]
+        stripe_subscription_id:
+          type: string
+          examples: [sub_1QxY2Z3a4b5c6d7e]
+        status:
+          $ref: '#/components/schemas/StripeSubscriptionStatus'
+        billing_interval:
+          $ref: '#/components/schemas/BillingInterval'
+        price:
+          $ref: '#/components/schemas/Money'
+        current_period_start:
+          type: string
+          format: date-time
+        current_period_end:
+          type: string
+          format: date-time
+        cancel_at_period_end:
+          type: boolean
+          description: Lemondták, de az időszak végéig még aktív.
+        canceled_at:
+          type: [string, 'null']
+          format: date-time
+        ended_at:
+          type: [string, 'null']
+          format: date-time
+
+    ProvisioningStatus:
+      type: string
+      enum: [pending, provisioned, failed]
+      description: A munkaterület állapotának szinkronizálása a `tenant-plane` felé.
+
+    Tenant:
+      type: object
+      required:
+        - id
+        - name
+        - subdomain
+        - status
+        - owner
+        - workspace_url
+        - subscription
+        - provisioning
+        - created_at
+        - activated_at
+        - canceled_at
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        name:
+          type: string
+          examples: [Akos60 Panzió]
+        subdomain:
+          type: string
+          examples: [akos60]
+        status:
+          $ref: '#/components/schemas/TenantStatus'
+        owner:
+          type: object
+          required: [name, email]
+          properties:
+            name:
+              type: string
+            email:
+              type: string
+              format: email
+        workspace_url:
+          type: string
+          format: uri
+          examples: ['https://akos60.inboxpanda.site']
+        subscription:
+          oneOf:
+            - $ref: '#/components/schemas/Subscription'
+            - type: 'null'
+        provisioning:
+          type: object
+          required: [status, last_synced_at, last_error]
+          properties:
+            status:
+              $ref: '#/components/schemas/ProvisioningStatus'
+            last_synced_at:
+              type: [string, 'null']
+              format: date-time
+            last_error:
+              type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+        activated_at:
+          type: [string, 'null']
+          format: date-time
+          description: Az első sikeres fizetés feldolgozásának időpontja.
+        canceled_at:
+          type: [string, 'null']
+          format: date-time
+
+    TenantDetail:
+      allOf:
+        - $ref: '#/components/schemas/Tenant'
+        - type: object
+          required: [usage_last_30_days]
+          properties:
+            usage_last_30_days:
+              $ref: '#/components/schemas/UsageTotals'
+
+    Invoice:
+      type: object
+      required:
+        - id
+        - stripe_invoice_id
+        - number
+        - status
+        - total
+        - amount_paid
+        - billing_reason
+        - period_start
+        - period_end
+        - paid_at
+        - hosted_invoice_url
+        - created_at
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        stripe_invoice_id:
+          type: string
+          examples: [in_1QxY2Z3a4b5c6d7e]
+        number:
+          type: [string, 'null']
+          examples: [A1B2C3D4-0001]
+        status:
+          type: string
+          enum: [draft, open, paid, uncollectible, void]
+        total:
+          $ref: '#/components/schemas/Money'
+        amount_paid:
+          $ref: '#/components/schemas/Money'
+        billing_reason:
+          type: string
+          description: A Stripe Invoice `billing_reason` mezője, például `subscription_create` vagy `subscription_cycle`.
+        period_start:
+          type: string
+          format: date-time
+        period_end:
+          type: string
+          format: date-time
+        paid_at:
+          type: [string, 'null']
+          format: date-time
+        hosted_invoice_url:
+          type: [string, 'null']
+          format: uri
+        created_at:
+          type: string
+          format: date-time
+
+    StripeEventStatus:
+      type: string
+      enum: [pending, processed, ignored, failed]
+
+    StripeEventLog:
+      type: object
+      required: [id, stripe_event_id, type, tenant_id, status, attempts, error, received_at, processed_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        stripe_event_id:
+          type: string
+          examples: [evt_1QxY2Z3a4b5c6d7e]
+        type:
+          type: string
+          examples: [invoice.paid]
+        tenant_id:
+          oneOf:
+            - $ref: '#/components/schemas/Ulid'
+            - type: 'null'
+        status:
+          $ref: '#/components/schemas/StripeEventStatus'
+        attempts:
+          type: integer
+          minimum: 0
+        error:
+          type: [string, 'null']
+        received_at:
+          type: string
+          format: date-time
+        processed_at:
+          type: [string, 'null']
+          format: date-time
+
+    StripeWebhookEvent:
+      type: object
+      description: >-
+        A Stripe Event objektum. Csak a feldolgozáshoz szükséges mezőket írjuk le; a teljes szerkezet
+        a Stripe API dokumentációjában található.
+      required: [id, object, type, created, livemode, data]
+      additionalProperties: true
+      properties:
+        id:
+          type: string
+          examples: [evt_1QxY2Z3a4b5c6d7e]
+        object:
+          type: string
+          const: event
+        type:
+          type: string
+          examples: [invoice.paid]
+        created:
+          type: integer
+          description: Unix időbélyeg.
+        livemode:
+          type: boolean
+        data:
+          type: object
+          required: [object]
+          properties:
+            object:
+              type: object
+              additionalProperties: true
+
+    UsageTotals:
+      type: object
+      required: [tickets_created, chat_tickets_created, form_tickets_created, customer_messages, staff_replies]
+      properties:
+        tickets_created:
+          type: integer
+          minimum: 0
+        chat_tickets_created:
+          type: integer
+          minimum: 0
+        form_tickets_created:
+          type: integer
+          minimum: 0
+        customer_messages:
+          type: integer
+          minimum: 0
+        staff_replies:
+          type: integer
+          minimum: 0
+
+    UsagePoint:
+      allOf:
+        - type: object
+          required: [date]
+          properties:
+            date:
+              type: string
+              format: date
+        - $ref: '#/components/schemas/UsageTotals'
+
+    UsageStatistics:
+      type: object
+      required: [from, to, tenant_id, totals, series]
+      properties:
+        from:
+          type: string
+          format: date
+        to:
+          type: string
+          format: date
+        tenant_id:
+          oneOf:
+            - $ref: '#/components/schemas/Ulid'
+            - type: 'null'
+        totals:
+          $ref: '#/components/schemas/UsageTotals'
+        series:
+          type: array
+          items:
+            $ref: '#/components/schemas/UsagePoint'
+
+    StatisticsOverview:
+      type: object
+      required:
+        - tenants
+        - subscriptions
+        - mrr
+        - revenue_last_30_days
+        - signups_last_30_days
+        - cancellations_last_30_days
+        - usage_last_30_days
+        - generated_at
+      properties:
+        tenants:
+          type: object
+          description: Az előfizetők száma állapotonként.
+          required: [pending_payment, active, past_due, canceled]
+          properties:
+            pending_payment:
+              type: integer
+            active:
+              type: integer
+            past_due:
+              type: integer
+            canceled:
+              type: integer
+        subscriptions:
+          type: object
+          description: Az aktív és a `past_due` előfizetések száma számlázási időszakonként.
+          required: [month, year]
+          properties:
+            month:
+              type: integer
+            year:
+              type: integer
+        mrr:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: Havi ismétlődő bevétel. Az éves díj tizenketted részével számol.
+        revenue_last_30_days:
+          allOf:
+            - $ref: '#/components/schemas/Money'
+          description: Az utolsó 30 napban kifizetett számlák összege.
+        signups_last_30_days:
+          type: integer
+          description: Az utolsó 30 napban aktivált előfizetők száma.
+        cancellations_last_30_days:
+          type: integer
+        usage_last_30_days:
+          $ref: '#/components/schemas/UsageTotals'
+        generated_at:
+          type: string
+          format: date-time
+
+    BillingPortalSessionRequest:
+      type: object
+      required: [return_url]
+      properties:
+        return_url:
+          type: string
+          format: uri
+          description: Ide tér vissza a felhasználó a Stripe ügyfélportálról. Csak az előfizető saját aldomainje fogadható el.
+          examples: ['https://akos60.inboxpanda.site/admin/billing']
+
+    BillingPortalSession:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+
+    PaginationLinks:
+      type: object
+      required: [first, last, prev, next]
+      properties:
+        first:
+          type: string
+          format: uri
+        last:
+          type: string
+          format: uri
+        prev:
+          type: [string, 'null']
+          format: uri
+        next:
+          type: [string, 'null']
+          format: uri
+
+    PaginationMeta:
+      type: object
+      required: [current_page, from, last_page, per_page, to, total]
+      properties:
+        current_page:
+          type: integer
+        from:
+          type: [integer, 'null']
+        last_page:
+          type: integer
+        per_page:
+          type: integer
+        to:
+          type: [integer, 'null']
+        total:
+          type: integer
+
+    Error:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+        code:
+          type: string
+          description: Géppel feldolgozható hibakód üzleti hibáknál.
+
+    ValidationError:
+      type: object
+      required: [message, errors]
+      properties:
+        message:
+          type: string
+          examples: [The subdomain has already been taken.]
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+          examples:
+            - subdomain: [The subdomain has already been taken.]

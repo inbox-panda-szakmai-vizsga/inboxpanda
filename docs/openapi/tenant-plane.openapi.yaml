@@ -1,0 +1,2553 @@
+openapi: 3.1.0
+info:
+  title: InboxPanda tenant-plane API
+  version: 0.1.0
+  summary: Az előfizető vállalkozások és ügyfeleik backendje.
+  description: |
+    A `tenant-plane` Laravel REST API tervezett szerződése. Ez a backend kezeli a munkaterületek beállításait, a munkatársakat és a jogosultságaikat, a chatből és az űrlapról érkező jegyeket, valamint az ügyfelek OTP-s belépését.
+
+    A projekt tervezési fázisban van, ezért ez a dokumentum a megvalósítás előtti szerződés. Ha a megvalósítás eltér tőle, a specet is frissíteni kell.
+
+    ## A vállalkozás azonosítása és az adathatár
+
+    Egy telepítés szolgálja ki az összes előfizetőt. A vállalkozást a kérés hosztja azonosítja: a `https://akos60.inboxpanda.site/api/v1/...` kérés az `akos60` munkaterülethez tartozik. A reverse proxy az `/api` útvonalat a `tenant-plane`-re, a többit a `tenant-site`-ra irányítja. Ismeretlen aldomainre minden végpont 404-gyel válaszol.
+
+    Minden lekérdezés és módosítás az aktuális munkaterületre szűr:
+
+    - a munkatárs csak a saját munkaterületének jegyeit, munkatársait és beállításait éri el, más vállalkozás aldomainjén a munkamenete nem érvényes;
+    - az ügyfél a portálon csak az aktuális munkaterület és az OTP-vel igazolt e-mail-címe jegyeit látja;
+    - a chatlátogató csak a saját chatjét éri el a létrehozáskor kapott `visitorToken`-nel;
+    - a belső megjegyzések (`note`) csak a munkatársi végpontokon jelennek meg.
+
+    Más munkaterülethez tartozó erőforrásra a válasz 404, hogy a létezése se derüljön ki.
+
+    ## Hívók és hitelesítés
+
+    | Hívó | Útvonalak | Hitelesítés |
+    | --- | --- | --- |
+    | Beágyazott chat és űrlap a vállalkozás honlapján | `/workspace`, `/widget/*` | nincs, illetve `visitorToken` |
+    | Ügyfélportál (`[vallalkozas].inboxpanda.site`) | `/portal/*` | `customerSession` (OTP után) |
+    | Munkatársi felület és PWA (`[vallalkozas].inboxpanda.site/admin`) | `/staff/*` | `staffSession` |
+    | E-mail-szolgáltató | `/webhooks/inbound-email` | `inboundWebhookAuth` |
+    | `control-plane` | `/internal/*` | `serviceToken` |
+
+    ## A jegy életútja
+
+    | Állapot | Jelentés | Mikor áll be |
+    | --- | --- | --- |
+    | `open` | Munkatársi válaszra vár. | Új jegy, vagy az ügyfél újabb üzenetet küldött. Lezárt jegyre érkező ügyfélüzenet is újranyitja. |
+    | `answered` | A munkatárs válaszolt, az ügyfél következik. | Munkatársi válasz (`reply`) után. Belső megjegyzés nem változtat az állapoton. |
+    | `closed` | Lezárt ügy. | A munkatárs lezárja. |
+
+    ## E-mail-cím kérése a chatben
+
+    A chat első ügyfélüzenete e-mail-cím nélkül is jegyet nyit. A 10 perces várakozás ettől az üzenettől indul (`email_request.due_at`). Ha addig nem érkezik az ügyfélnek szóló munkatársi válasz, egy ütemezett feladat `requested` állapotba teszi a kérést, és a chatablak felajánlja az e-mailes folytatást. A várakozást csak az első munkatársi válasz zárja le, belső megjegyzés nem. A cím megadása önkéntes. Megadása után a munkatársi válaszok e-mailben is kimennek, és a viszontválaszok ugyanahhoz a jegyhez kerülnek.
+
+    ## E-mailes szálkövetés
+
+    A kimenő válaszlevél `Reply-To` címe jegyenként egyedi (`reply+{token}@inbound.inboxpanda.site`), a `Message-ID` fejlécét pedig a rendszer eltárolja. A bejövő levelet a címzett tokenje, ennek hiányában az `In-Reply-To` és a `References` fejléc alapján kapcsolja a jegyhez. Így egy már folyamatban lévő ügyben az e-mailes válasz megőrzi a beszélgetés folytonosságát.
+
+    ## Konvenciók
+
+    - Az útvonalak a `/api/v1` előtag alatt érhetők el. Kivétel a Sanctum `/sanctum/csrf-cookie` végpontja.
+    - Az azonosítók kisbetűs ULID-ek (Laravel `HasUlids`). A jegyeknek munkaterületenként egyedi, 1-től induló sorszáma (`number`) is van, az útvonalakban ez szerepel.
+    - Az időpontok ISO 8601 formátumúak, UTC időzónában.
+    - Az egyedi erőforrás a `data` kulcs alatt érkezik (Laravel API Resource). A lapozott listák `data`, `links` és `meta` kulcsot tartalmaznak.
+    - Hiba esetén a törzs `{ "message": "..." }`, üzleti hibánál `code` mezővel. Validációs hibánál (422) az `errors` mezőnként sorolja fel a hibaüzeneteket.
+    - Ha a munkaterület fel van függesztve (`suspended`), a widget-, a portál- és a jegyvégpontok 403-mal és `workspace_inactive` kóddal válaszolnak. A munkatárs ilyenkor is beléphet, és eléri a `/staff/billing` végpontokat.
+servers:
+  - url: https://{tenant}.inboxpanda.site/api/v1
+    description: Éles környezet. A vállalkozást az aldomain azonosítja.
+    variables:
+      tenant:
+        default: akos60
+        description: Az előfizető vállalkozás aldomainje.
+  - url: http://{tenant}.localhost:8001/api/v1
+    description: Helyi fejlesztés. A böngészők a `*.localhost` aldomaineket a saját gépre oldják fel.
+    variables:
+      tenant:
+        default: akos60
+security:
+  - staffSession: []
+tags:
+  - name: Nyilvános
+    description: A munkaterület nyilvános adatai a widgetnek és az ügyfélportálnak.
+  - name: Chat widget
+    description: A vállalkozás honlapjába ágyazott chatablak.
+  - name: Űrlap widget
+    description: A vállalkozás honlapjába ágyazott kapcsolatfelvételi űrlap.
+  - name: Ügyfélportál
+    description: Az ügyfél OTP-s belépése és a saját jegyei az aldomain főoldalán.
+  - name: Munkatársi hitelesítés
+    description: A munkatársak belépése, jelszó-visszaállítás és a meghívók elfogadása.
+  - name: Jegyek
+    description: A munkatársi jegykezelés weben és a PWA-ban.
+  - name: Munkaterület
+    description: A munkaterület beállításai és a beágyazási útmutató.
+  - name: Munkatársak
+    description: A munkatársak és a meghívók kezelése.
+  - name: Számlázás
+    description: Az előfizetés állapota és a Stripe ügyfélportál elérése.
+  - name: Bejövő e-mail
+    description: Az ügyfelek e-mailes viszontválaszainak fogadása.
+  - name: Belső API
+    description: Szolgáltatások közötti hívások. Csak a belső hálózatról érhető el.
+
+paths:
+  /workspace:
+    get:
+      tags: [Nyilvános]
+      operationId: getPublicWorkspace
+      summary: A munkaterület nyilvános adatai
+      description: >-
+        A chat widget ebből veszi az üdvözlőszöveget, az ügyfélportál pedig a vállalkozás nevét.
+        Felfüggesztett munkaterületnél is 200-zal válaszol, ilyenkor `accepting_messages = false`,
+        és a widget nem jelenik meg.
+      security: []
+      responses:
+        '200':
+          description: A munkaterület nyilvános adatai.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/PublicWorkspace'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /widget/chats:
+    post:
+      tags: [Chat widget]
+      operationId: startChat
+      summary: Chat indítása az első üzenettel
+      description: >-
+        A látogató első üzenete e-mail-cím nélkül is `chat` csatornás jegyet nyit, és elindítja a 10 perces
+        várakozást. A válaszban kapott `visitor_token` csak egyszer jelenik meg. A widget a böngésző
+        `localStorage`-ában tárolja, és a további chatkéréseknél `Authorization: Bearer` fejlécben küldi.
+        A böngésző `Origin` fejléce csak a munkaterület beállított webcímének originje vagy a vállalkozás
+        saját aldomainje lehet. Ez nem hitelesítés, a visszaélések ellen a kérésszám-korlátozás is véd.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartChatRequest'
+      responses:
+        '201':
+          description: A jegy létrejött.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StartedChat'
+        '403':
+          $ref: '#/components/responses/WidgetForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /widget/chats/{chat}:
+    parameters:
+      - $ref: '#/components/parameters/ChatId'
+    get:
+      tags: [Chat widget]
+      operationId: getChat
+      summary: A chat állapota és üzenetei
+      description: >-
+        A widget 3–5 másodpercenként lekérdezi az új üzeneteket. Az `after` paraméterrel csak az adott
+        üzenetnél újabbak érkeznek. Az `email_request.state = requested` jelzi, hogy a widget ajánlja fel
+        az e-mailes folytatást. A belső megjegyzések itt nem jelennek meg.
+      security:
+        - visitorToken: []
+      parameters:
+        - $ref: '#/components/parameters/AfterMessage'
+      responses:
+        '200':
+          description: A chat aktuális állapota.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/WidgetChat'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WidgetForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /widget/chats/{chat}/messages:
+    parameters:
+      - $ref: '#/components/parameters/ChatId'
+    post:
+      tags: [Chat widget]
+      operationId: sendChatMessage
+      summary: Újabb ügyfélüzenet a chatben
+      description: A jegy állapota `open` lesz. Lezárt jegynél az üzenet újranyitja a jegyet.
+      security:
+        - visitorToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessageBody'
+      responses:
+        '201':
+          description: Az üzenet rögzítve.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/PublicMessage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WidgetForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /widget/chats/{chat}/email:
+    parameters:
+      - $ref: '#/components/parameters/ChatId'
+    put:
+      tags: [Chat widget]
+      operationId: setChatEmail
+      summary: E-mail-cím megadása az e-mailes folytatáshoz
+      description: >-
+        A meglévő jegyhez kapcsolja az ügyfél e-mail-címét. Ezután a munkatársi válaszok e-mailben is
+        kimennek, és az ügyfél az ügyfélportálon is látja a jegyet. A megadás önkéntes, és nem csak
+        `requested` állapotban lehetséges.
+      security:
+        - visitorToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatEmailRequest'
+      responses:
+        '200':
+          description: A cím a jegyhez kapcsolva.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/WidgetChat'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WidgetForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A jegyhez már tartozik e-mail-cím (`code = email_already_set`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /widget/form-submissions:
+    post:
+      tags: [Űrlap widget]
+      operationId: submitContactForm
+      summary: Kapcsolatfelvételi űrlap beküldése
+      description: >-
+        `form` csatornás jegyet nyit, amelyhez már a beküldéskor tartozik e-mail-cím. Az ügyfél
+        visszaigazoló levelet kap, amelyben a link az ügyfélportálra vezet. A válaszok e-mailben
+        érkeznek, a viszontválasz ugyanahhoz a jegyhez kerül. A `website` mező csapda a robotoknak:
+        ha nem üres, a végpont 202-vel válaszol, de nem hoz létre jegyet.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FormSubmissionRequest'
+      responses:
+        '202':
+          description: A megkeresés beérkezett.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/FormSubmissionResult'
+        '403':
+          $ref: '#/components/responses/WidgetForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /sanctum/csrf-cookie:
+    servers:
+      - url: https://{tenant}.inboxpanda.site
+        variables:
+          tenant:
+            default: akos60
+      - url: http://{tenant}.localhost:8001
+        variables:
+          tenant:
+            default: akos60
+    get:
+      tags: [Munkatársi hitelesítés]
+      operationId: getCsrfCookie
+      summary: CSRF-süti lekérése
+      description: >-
+        A Sanctum SPA-hitelesítés első lépése az ügyfélportálon és a munkatársi felületen is. Beállítja az
+        `XSRF-TOKEN` sütit, amelynek értékét a felület minden állapotmódosító kérésben `X-XSRF-TOKEN`
+        fejlécként visszaküldi.
+      security: []
+      responses:
+        '204':
+          description: A süti beállítva.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+
+  /portal/auth/otp:
+    post:
+      tags: [Ügyfélportál]
+      operationId: requestCustomerOtp
+      summary: Egyszer használatos kód kérése
+      description: >-
+        Hatjegyű kódot küld a megadott címre, amely 10 percig érvényes. A válasz akkor is 202, ha az
+        e-mail-címhez nem tartozik jegy, így a végpontból nem derül ki, ki ügyfele a vállalkozásnak.
+        Új kód kérésekor a korábbi érvényét veszti.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpRequest'
+      responses:
+        '202':
+          description: Ha a cím érvényes, a kód elindult.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /portal/auth/otp/verify:
+    post:
+      tags: [Ügyfélportál]
+      operationId: verifyCustomerOtp
+      summary: Belépés a kóddal
+      description: >-
+        Helyes kód esetén ügyfél-munkamenetet indít az aktuális munkaterületre és az igazolt e-mail-címre.
+        Egy kóddal legfeljebb 5 hibás próbálkozás lehetséges, utána új kódot kell kérni.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OtpVerifyRequest'
+      responses:
+        '200':
+          description: Sikeres belépés. A munkamenet-süti beállítva.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Customer'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Hibás vagy lejárt kód.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /portal/auth/logout:
+    post:
+      tags: [Ügyfélportál]
+      operationId: logoutCustomer
+      summary: Kilépés a portálról
+      security:
+        - customerSession: []
+      responses:
+        '204':
+          description: Az ügyfél-munkamenet megszűnt.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /portal/auth/customer:
+    get:
+      tags: [Ügyfélportál]
+      operationId: getCurrentCustomer
+      summary: A belépett ügyfél
+      security:
+        - customerSession: []
+      responses:
+        '200':
+          description: A belépett ügyfél adatai.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Customer'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /portal/tickets:
+    get:
+      tags: [Ügyfélportál]
+      operationId: listCustomerTickets
+      summary: Az ügyfél jegyei
+      description: >-
+        Az aktuális munkaterület azon jegyei, amelyekhez az OTP-vel igazolt e-mail-cím tartozik.
+        A legutóbbi üzenet szerint csökkenő sorrendben.
+      security:
+        - customerSession: []
+      parameters:
+        - name: status
+          in: query
+          description: Szűrés állapotra. Több érték vesszővel elválasztva adható meg.
+          style: form
+          explode: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/TicketStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: A jegyek lapozott listája.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PortalTicket'
+                  links:
+                    $ref: '#/components/schemas/PaginationLinks'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+
+  /portal/tickets/{ticket}:
+    parameters:
+      - $ref: '#/components/parameters/TicketNumber'
+    get:
+      tags: [Ügyfélportál]
+      operationId: getCustomerTicket
+      summary: Egy jegy előzményei az ügyfélnek
+      description: >-
+        Csak az ügyfélnek szóló üzeneteket adja vissza, belső megjegyzést nem. Ha a jegy más e-mail-címhez
+        vagy más munkaterülethez tartozik, a válasz 404.
+      security:
+        - customerSession: []
+      responses:
+        '200':
+          description: A jegy és az üzenetei.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/PortalTicketDetail'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /portal/tickets/{ticket}/messages:
+    parameters:
+      - $ref: '#/components/parameters/TicketNumber'
+    post:
+      tags: [Ügyfélportál]
+      operationId: sendCustomerPortalMessage
+      summary: Válasz a portálról
+      description: A jegy állapota `open` lesz. Lezárt jegynél az üzenet újranyitja a jegyet.
+      security:
+        - customerSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessageBody'
+      responses:
+        '201':
+          description: Az üzenet rögzítve.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/PublicMessage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /staff/auth/login:
+    post:
+      tags: [Munkatársi hitelesítés]
+      operationId: loginStaff
+      summary: Munkatárs belépése
+      description: >-
+        Csak az aktuális munkaterület aktív munkatársa léphet be. Ugyanaz az e-mail-cím másik munkaterületen
+        külön fiókot jelent.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Sikeres belépés. A munkamenet-süti beállítva.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StaffUser'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /staff/auth/logout:
+    post:
+      tags: [Munkatársi hitelesítés]
+      operationId: logoutStaff
+      summary: Kilépés
+      responses:
+        '204':
+          description: A munkamenet megszűnt.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /staff/auth/user:
+    get:
+      tags: [Munkatársi hitelesítés]
+      operationId: getCurrentStaffUser
+      summary: A belépett munkatárs
+      responses:
+        '200':
+          description: A belépett munkatárs és a munkaterülete.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StaffUser'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /staff/auth/forgot-password:
+    post:
+      tags: [Munkatársi hitelesítés]
+      operationId: requestStaffPasswordReset
+      summary: Jelszó-visszaállító link kérése
+      description: A válasz akkor is 202, ha az e-mail-cím nem tartozik munkatárshoz.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+      responses:
+        '202':
+          description: Ha a cím ismert, a levél elindult.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /staff/auth/reset-password:
+    post:
+      tags: [Munkatársi hitelesítés]
+      operationId: resetStaffPassword
+      summary: Új jelszó beállítása
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetPasswordRequest'
+      responses:
+        '204':
+          description: A jelszó megváltozott.
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /staff/auth/invitations/{token}:
+    parameters:
+      - $ref: '#/components/parameters/InvitationToken'
+    get:
+      tags: [Munkatársi hitelesítés]
+      operationId: getInvitation
+      summary: Meghívó megtekintése
+      description: A meghívólevélben kapott link nyitóoldala ebből mutatja, melyik munkaterületre és milyen szerepkörrel szól a meghívó.
+      security: []
+      responses:
+        '200':
+          description: A meghívó adatai.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/InvitationPreview'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/InvitationGone'
+
+  /staff/auth/invitations/{token}/accept:
+    parameters:
+      - $ref: '#/components/parameters/InvitationToken'
+    post:
+      tags: [Munkatársi hitelesítés]
+      operationId: acceptInvitation
+      summary: Meghívó elfogadása
+      description: >-
+        Létrehozza a munkatárs fiókját a meghívóban szereplő e-mail-címmel és szerepkörrel, majd beléptet.
+        A munkaterület tulajdonosa is így állítja be a jelszavát az aktiválás után.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AcceptInvitationRequest'
+      responses:
+        '200':
+          description: A fiók létrejött, a munkamenet-süti beállítva.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StaffUser'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/InvitationGone'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /staff/tickets:
+    get:
+      tags: [Jegyek]
+      operationId: listTickets
+      summary: Jegylista szűréssel
+      description: A munkaterület jegyei csatorna, állapot és felelős szerint szűrve.
+      parameters:
+        - name: channel
+          in: query
+          schema:
+            $ref: '#/components/schemas/TicketChannel'
+        - name: status
+          in: query
+          description: Szűrés állapotra. Több érték vesszővel elválasztva adható meg. Ha hiányzik, minden állapot szerepel.
+          style: form
+          explode: false
+          schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/TicketStatus'
+          example: [open, answered]
+        - name: assignee
+          in: query
+          description: '`me`: saját jegyek, `unassigned`: felelős nélküli jegyek, vagy egy munkatárs azonosítója.'
+          schema:
+            anyOf:
+              - type: string
+                enum: [me, unassigned]
+              - $ref: '#/components/schemas/Ulid'
+        - name: q
+          in: query
+          description: Keresés a tárgyban, az ügyfél nevében és e-mail-címében, valamint a jegy sorszámában.
+          schema:
+            type: string
+            maxLength: 100
+        - name: sort
+          in: query
+          description: Rendezési mező. A `-` előtag csökkenő sorrendet jelent.
+          schema:
+            type: string
+            enum: [created_at, -created_at, last_message_at, -last_message_at]
+            default: -last_message_at
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PerPage'
+      responses:
+        '200':
+          description: A jegyek lapozott listája.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, links, meta]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Ticket'
+                  links:
+                    $ref: '#/components/schemas/PaginationLinks'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /staff/tickets/{ticket}:
+    parameters:
+      - $ref: '#/components/parameters/TicketNumber'
+    get:
+      tags: [Jegyek]
+      operationId: getTicket
+      summary: Jegy részletei
+      description: Az üzenetek a `GET /staff/tickets/{ticket}/messages` végponton érhetők el.
+      responses:
+        '200':
+          description: A jegy adatai.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ticket'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Jegyek]
+      operationId: updateTicket
+      summary: Felelős vagy állapot módosítása
+      description: >-
+        Lezárás (`closed`), újranyitás (`open`), illetve a felelős átadása vagy törlése. Az `answered`
+        állapotot nem lehet kézzel beállítani, azt a munkatársi válasz állítja be. Felelős csak az
+        aktuális munkaterület aktív munkatársa lehet.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketUpdate'
+      responses:
+        '200':
+          description: A módosított jegy.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ticket'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /staff/tickets/{ticket}/claim:
+    parameters:
+      - $ref: '#/components/parameters/TicketNumber'
+    post:
+      tags: [Jegyek]
+      operationId: claimTicket
+      summary: Jegy magamhoz vétele
+      description: >-
+        A belépett munkatárs lesz a jegy felelőse. Ha a jegy már az övé, a hívás nem változtat semmin.
+        Ha más a felelős, a válasz 409, így két munkatárs nem veheti magához egyszerre ugyanazt a jegyet.
+        Átadáshoz a `PATCH /staff/tickets/{ticket}` használható.
+      responses:
+        '200':
+          description: A jegy a belépett munkatársé.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ticket'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A jegynek már más a felelőse (`code = ticket_already_assigned`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /staff/tickets/{ticket}/messages:
+    parameters:
+      - $ref: '#/components/parameters/TicketNumber'
+    get:
+      tags: [Jegyek]
+      operationId: listTicketMessages
+      summary: A jegy előzményei
+      description: >-
+        Az ügyfélüzenetek, a munkatársi válaszok és a belső megjegyzések időrendben. Az `after` paraméterrel
+        a felület csak az új üzeneteket kéri le.
+      parameters:
+        - $ref: '#/components/parameters/AfterMessage'
+      responses:
+        '200':
+          description: Az üzenetek időrendben.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TicketMessage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [Jegyek]
+      operationId: createTicketMessage
+      summary: Válasz az ügyfélnek vagy belső megjegyzés
+      description: |
+        - `reply`: az ügyfélnek szóló válasz. Chat csatornán azonnal megjelenik a chatablakban. Ha a jegyhez tartozik e-mail-cím, a queue worker e-mailben is elküldi. Az első válasz lezárja a 10 perces várakozást, és a jegy állapota `answered` lesz.
+        - `note`: belső megjegyzés a kollégáknak. Az ügyfél sehol nem látja, és nem változtat a jegy állapotán.
+
+        Ha a jegynek még nincs felelőse, az első `reply` a küldőt teszi felelőssé.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewTicketMessage'
+      responses:
+        '201':
+          description: Az üzenet rögzítve.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TicketMessage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /staff/workspace:
+    get:
+      tags: [Munkaterület]
+      operationId: getWorkspaceSettings
+      summary: A munkaterület beállításai
+      responses:
+        '200':
+          description: A beállítások.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/WorkspaceSettings'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+    patch:
+      tags: [Munkaterület]
+      operationId: updateWorkspaceSettings
+      summary: Beállítások módosítása
+      description: 'Szerepkör: `admin`.'
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkspaceSettingsUpdate'
+      responses:
+        '200':
+          description: A módosított beállítások.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/WorkspaceSettings'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /staff/workspace/embed:
+    get:
+      tags: [Munkaterület]
+      operationId: getEmbedGuide
+      summary: Beágyazási útmutató és kezdeti beállítás
+      description: >-
+        A chatablak és a kapcsolatfelvételi űrlap beillesztőkódja, valamint a kezdeti beállítás lépései.
+        Mindkét kód a munkaterület aldomainjét tartalmazza, így ez határozza meg, melyik vállalkozás
+        fogadja a megkeresést. Szerepkör: `admin`.
+      x-required-role: admin
+      responses:
+        '200':
+          description: Az útmutató adatai.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/EmbedGuide'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /staff/members:
+    get:
+      tags: [Munkatársak]
+      operationId: listMembers
+      summary: Munkatársak listája
+      description: Minden munkatárs lekérheti, mert a felelős kiválasztásához és a szűréshez is kell.
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/StaffMemberStatus'
+      responses:
+        '200':
+          description: A munkaterület munkatársai név szerint rendezve.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/StaffMember'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WorkspaceInactive'
+
+  /staff/members/{member}:
+    parameters:
+      - name: member
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Ulid'
+    patch:
+      tags: [Munkatársak]
+      operationId: updateMember
+      summary: Szerepkör módosítása, letiltás vagy visszaengedés
+      description: >-
+        A letiltott munkatárs nem léphet be, a nyitott jegyei felelős nélkül maradnak, az üzenetei
+        megmaradnak az előzményekben. Az utolsó aktív admint nem lehet letiltani vagy `agent`
+        szerepkörűvé tenni. Szerepkör: `admin`.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StaffMemberUpdate'
+      responses:
+        '200':
+          description: A módosított munkatárs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/StaffMember'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A módosítás után nem maradna aktív admin (`code = last_admin`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /staff/invitations:
+    get:
+      tags: [Munkatársak]
+      operationId: listInvitations
+      summary: Meghívók listája
+      description: 'Szerepkör: `admin`.'
+      x-required-role: admin
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/InvitationStatus'
+            default: pending
+      responses:
+        '200':
+          description: A meghívók, a legújabb elöl.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Invitation'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Munkatársak]
+      operationId: createInvitation
+      summary: Kolléga meghívása
+      description: >-
+        Meghívólevelet küld egy 7 napig érvényes linkkel. Nem hívható meg olyan cím, amelyhez már tartozik
+        munkatárs vagy függő meghívó a munkaterületen. Szerepkör: `admin`.
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewInvitation'
+      responses:
+        '201':
+          description: A meghívó elküldve.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Invitation'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /staff/invitations/{invitation}:
+    parameters:
+      - $ref: '#/components/parameters/InvitationId'
+    delete:
+      tags: [Munkatársak]
+      operationId: revokeInvitation
+      summary: Meghívó visszavonása
+      description: 'A link ezután 410-zel válaszol. Szerepkör: `admin`.'
+      x-required-role: admin
+      responses:
+        '204':
+          description: A meghívó visszavonva.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A meghívót már elfogadták (`code = invitation_accepted`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /staff/invitations/{invitation}/resend:
+    parameters:
+      - $ref: '#/components/parameters/InvitationId'
+    post:
+      tags: [Munkatársak]
+      operationId: resendInvitation
+      summary: Meghívó újraküldése
+      description: 'Új linket küld, a régi érvényét veszti, a lejárat 7 nappal kitolódik. Szerepkör: `admin`.'
+      x-required-role: admin
+      responses:
+        '200':
+          description: A meghívó újraküldve.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Invitation'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A meghívót már elfogadták vagy visszavonták (`code = invitation_closed`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /staff/billing:
+    get:
+      tags: [Számlázás]
+      operationId: getBilling
+      summary: Az előfizetés állapota
+      description: >-
+        A `control-plane` által legutóbb küldött állapot. Felfüggesztett munkaterületnél is elérhető.
+        Szerepkör: `admin`.
+      x-required-role: admin
+      responses:
+        '200':
+          description: Az előfizetés adatai.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Billing'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /staff/billing/portal-session:
+    post:
+      tags: [Számlázás]
+      operationId: createStaffBillingPortalSession
+      summary: Stripe ügyfélportál megnyitása
+      description: >-
+        A fizetési mód cseréjéhez, a számlák megtekintéséhez és a lemondáshoz. A `tenant-plane` a
+        `control-plane` `POST /internal/tenants/{tenant}/billing-portal-sessions` végpontját hívja, és a
+        kapott URL-t adja vissza. A felület erre irányítja át az adminisztrátort. Szerepkör: `admin`.
+      x-required-role: admin
+      responses:
+        '201':
+          description: A munkamenet létrejött.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/BillingPortalSession'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '502':
+          description: A `control-plane` vagy a Stripe nem érhető el (`code = billing_unavailable`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /webhooks/inbound-email:
+    servers:
+      - url: https://hooks.inboxpanda.site/api/v1
+        description: Munkaterülettől független nyilvános hoszt a szolgáltatói webhookoknak.
+      - url: http://localhost:8001/api/v1
+        description: Helyi fejlesztés
+    post:
+      tags: [Bejövő e-mail]
+      operationId: receiveInboundEmail
+      summary: Bejövő e-mail fogadása
+      description: |
+        Az e-mail-szolgáltató ide továbbítja az `inbound.inboxpanda.site` domainre érkező leveleket. A munkaterületet és a jegyet nem a hoszt, hanem a levél azonosítja:
+
+        1. a címzett `reply+{token}@inbound.inboxpanda.site` tokenje,
+        2. ennek hiányában az `In-Reply-To`, majd a `References` fejlécben szereplő, korábban kiküldött `Message-ID`.
+
+        A levél csak akkor kerül a jegyhez, ha a feladó címe megegyezik a jegyhez tartozó ügyfélcímmel. A rendszer levágja az idézett előzményt, a jegy állapota `open` lesz, lezárt jegynél újranyílik. Ugyanazt a `message_id`-t a rendszer csak egyszer dolgozza fel, az ismételt kézbesítés `duplicate` eredményt ad.
+
+        A felismerhetetlen vagy nem egyező levelet a végpont `ignored` eredménnyel naplózza, és 200-zal válaszol, hogy a szolgáltató ne küldje újra.
+
+        Az e-mail-szolgáltató még nincs kiválasztva. A törzs egy normalizált forma; ha a választott szolgáltató saját formátumot küld, a controller alakítja át, és a sémát ehhez kell igazítani. A mellékletek kezelése nem része az első verziónak.
+      security:
+        - inboundWebhookAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InboundEmail'
+      responses:
+        '200':
+          description: A levél feldolgozva vagy szándékosan figyelmen kívül hagyva.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/InboundEmailResult'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /internal/workspaces/{workspace}:
+    servers:
+      - url: http://tenant-plane.internal/api/v1
+        description: Belső hálózat
+      - url: http://localhost:8001/api/v1
+        description: Helyi fejlesztés
+    parameters:
+      - name: workspace
+        in: path
+        required: true
+        description: A munkaterület azonosítója, amely megegyezik a `control-plane` tenant-azonosítójával.
+        schema:
+          $ref: '#/components/schemas/Ulid'
+    put:
+      tags: [Belső API]
+      operationId: upsertWorkspace
+      summary: Munkaterület létrehozása vagy állapotfrissítése
+      description: >-
+        A `control-plane` hívja az első sikeres fizetés után és minden előfizetés-változáskor. Idempotens:
+        ugyanazzal az azonosítóval megismételt hívás ugyanazt a munkaterületet frissíti, így az ismételten
+        kézbesített Stripe-esemény nem hoz létre második munkaterületet. Első létrehozáskor `admin`
+        szerepkörű meghívót küld a tulajdonosnak.
+      security:
+        - serviceToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkspaceProvisioning'
+      responses:
+        '200':
+          description: A meglévő munkaterület frissítve.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ProvisionedWorkspace'
+        '201':
+          description: A munkaterület létrejött, a tulajdonos meghívója elindult.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/ProvisionedWorkspace'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '409':
+          description: Az aldomain már egy másik azonosítójú munkaterületé (`code = subdomain_conflict`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+  /internal/usage:
+    servers:
+      - url: http://tenant-plane.internal/api/v1
+        description: Belső hálózat
+      - url: http://localhost:8001/api/v1
+        description: Helyi fejlesztés
+    get:
+      tags: [Belső API]
+      operationId: getUsage
+      summary: Napi használati összesítések
+      description: >-
+        A `control-plane` ütemezett feladata naponta lekéri, és ebből készülnek az üzemeltetői statisztikák.
+        Munkaterületenként és naponként egy sort ad, a forgalom nélküli napokat kihagyja.
+      security:
+        - serviceToken: []
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          required: true
+          description: Legfeljebb 31 nappal a `from` után.
+          schema:
+            type: string
+            format: date
+        - name: workspace_id
+          in: query
+          schema:
+            $ref: '#/components/schemas/Ulid'
+      responses:
+        '200':
+          description: A napi összesítések.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/UsageDay'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+
+components:
+  securitySchemes:
+    staffSession:
+      type: apiKey
+      in: cookie
+      name: inboxpanda_tenant_session
+      description: >-
+        Laravel Sanctum SPA-hitelesítés a `staff` guarddal. A süti csak a vállalkozás saját aldomainjére
+        érvényes (`SESSION_DOMAIN` üres), és a szerver azt is ellenőrzi, hogy a munkatárs az aktuális
+        hoszt munkaterületéhez tartozik. A telepített PWA ugyanerről az originről fut, ezért ugyanezt a
+        sütit használja. Állapotmódosító kéréseknél az `X-XSRF-TOKEN` fejléc is kötelező, hiánya esetén a
+        válasz 419.
+    customerSession:
+      type: apiKey
+      in: cookie
+      name: inboxpanda_tenant_session
+      description: >-
+        Ugyanaz a munkamenet-süti a `customer` guarddal, sikeres OTP-ellenőrzés után. A munkamenet a
+        munkaterülethez és az igazolt e-mail-címhez kötött. Állapotmódosító kéréseknél az `X-XSRF-TOKEN`
+        fejléc is kötelező.
+    visitorToken:
+      type: http
+      scheme: bearer
+      description: >-
+        A `POST /widget/chats` válaszában kapott, egyetlen chathez tartozó véletlen token. A szerver csak a
+        hash-ét tárolja. A widget harmadik fél oldalán fut, ezért nem sütire, hanem fejlécre épül.
+    inboundWebhookAuth:
+      type: http
+      scheme: basic
+      description: >-
+        Az e-mail-szolgáltató webhook-URL-jébe épített felhasználónév és jelszó. Ha a választott szolgáltató
+        aláírást küld, a sémát arra kell cserélni.
+    serviceToken:
+      type: http
+      scheme: bearer
+      description: >-
+        Szolgáltatások közötti statikus token (`CONTROL_PLANE_SERVICE_TOKEN`). Csak a belső hálózatról
+        érkező kéréseket fogadjuk el.
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PerPage:
+      name: per_page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 25
+    TicketNumber:
+      name: ticket
+      in: path
+      required: true
+      description: A jegy munkaterületen belüli sorszáma.
+      schema:
+        type: integer
+        minimum: 1
+        examples: [456]
+    ChatId:
+      name: chat
+      in: path
+      required: true
+      description: A chatjegy azonosítója.
+      schema:
+        $ref: '#/components/schemas/Ulid'
+    AfterMessage:
+      name: after
+      in: query
+      description: Csak az ennél az azonosítójú üzenetnél újabb üzenetek. A ULID időrendben rendezhető.
+      schema:
+        $ref: '#/components/schemas/Ulid'
+    InvitationId:
+      name: invitation
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Ulid'
+    InvitationToken:
+      name: token
+      in: path
+      required: true
+      description: A meghívólevélben kapott egyszer használatos token.
+      schema:
+        type: string
+        minLength: 40
+        maxLength: 128
+
+  responses:
+    Unauthenticated:
+      description: Hiányzó vagy érvénytelen hitelesítés.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            message: Unauthenticated.
+    Forbidden:
+      description: >-
+        A művelethez `admin` szerepkör kell (`code = forbidden`), vagy a munkaterület fel van függesztve
+        (`code = workspace_inactive`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    WorkspaceInactive:
+      description: A munkaterület fel van függesztve (`code = workspace_inactive`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            message: This workspace is currently inactive.
+            code: workspace_inactive
+    WidgetForbidden:
+      description: >-
+        A munkaterület fel van függesztve (`code = workspace_inactive`), az adott csatorna ki van kapcsolva
+        (`code = channel_disabled`), vagy a kérés originje nem engedélyezett (`code = origin_not_allowed`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: A kért erőforrás nem létezik, vagy nem az aktuális munkaterülethez, illetve ügyfélhez tartozik.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InvitationGone:
+      description: A meghívó lejárt, visszavonták vagy már elfogadták (`code = invitation_closed`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    ValidationFailed:
+      description: Érvénytelen kérés.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ValidationError'
+    TooManyRequests:
+      description: Túl sok kérés. A `Retry-After` fejléc mutatja, hány másodperc múlva lehet újrapróbálni.
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Ulid:
+      type: string
+      pattern: '^[0-9a-hjkmnp-tv-z]{26}$'
+      examples: [01jdq8z3v6k4n2r7t9w1x5y8ab]
+
+    TicketChannel:
+      type: string
+      enum: [chat, form]
+
+    TicketStatus:
+      type: string
+      enum: [open, answered, closed]
+      description: |
+        - `open`: munkatársi válaszra vár.
+        - `answered`: a munkatárs válaszolt, az ügyfél következik.
+        - `closed`: lezárva. Új ügyfélüzenet újranyitja.
+
+    WorkspaceStatus:
+      type: string
+      enum: [active, past_due, suspended]
+      description: |
+        - `active`: a munkaterület teljesen használható.
+        - `past_due`: a legutóbbi fizetés sikertelen volt. A munkaterület használható, a felület figyelmeztetést mutat.
+        - `suspended`: az előfizetés megszűnt. A widget, a portál és a jegykezelés nem érhető el.
+
+    Message:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+
+    PublicWorkspace:
+      type: object
+      required: [name, subdomain, portal_url, chat_greeting, chat_enabled, form_enabled, accepting_messages]
+      properties:
+        name:
+          type: string
+          examples: [Akos60 Panzió]
+        subdomain:
+          type: string
+          examples: [akos60]
+        portal_url:
+          type: string
+          format: uri
+          examples: ['https://akos60.inboxpanda.site']
+        chat_greeting:
+          type: string
+          examples: [Szia! Miben segíthetünk?]
+        chat_enabled:
+          type: boolean
+        form_enabled:
+          type: boolean
+        accepting_messages:
+          type: boolean
+          description: '`false`, ha a munkaterület fel van függesztve.'
+
+    EmailRequest:
+      type: object
+      description: Csak chatjegynél van értéke.
+      required: [state, due_at]
+      properties:
+        state:
+          type: string
+          enum: [waiting, requested, provided, not_needed]
+          description: |
+            - `waiting`: még nem telt el 10 perc, és nincs munkatársi válasz.
+            - `requested`: letelt a 10 perc válasz nélkül, a widget felajánlja az e-mailes folytatást. Egy későbbi munkatársi válasz sem vonja vissza.
+            - `provided`: az ügyfél megadta az e-mail-címét.
+            - `not_needed`: a munkatárs 10 percen belül válaszolt.
+        due_at:
+          type: string
+          format: date-time
+          description: A jegyet megnyitó ügyfélüzenet után 10 perccel.
+
+    PublicMessage:
+      type: object
+      description: Az ügyfélnek is látható üzenet. Belső megjegyzés soha nem jelenik meg ebben a formában.
+      required: [id, type, body, author_name, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        type:
+          type: string
+          enum: [customer, reply]
+          description: '`customer`: az ügyfél üzenete, `reply`: munkatársi válasz.'
+        body:
+          type: string
+        author_name:
+          type: [string, 'null']
+          description: Válasznál a munkatárs megjelenített neve, ügyfélüzenetnél `null`.
+          examples: [Recepció – Anna]
+        created_at:
+          type: string
+          format: date-time
+
+    MessageBody:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 5000
+
+    StartChatRequest:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 5000
+          examples: [Be lehet jelentkezni este tizenegy után?]
+        name:
+          type: string
+          maxLength: 120
+          description: Opcionális, ha a látogató megadja.
+        page_url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: Az oldal, amelyen a látogató a chatet elindította. A munkatárs a jegynél látja.
+
+    WidgetChat:
+      type: object
+      required: [id, number, status, customer_email, email_request, messages]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        number:
+          type: integer
+          examples: [456]
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        customer_email:
+          type: [string, 'null']
+          format: email
+        email_request:
+          $ref: '#/components/schemas/EmailRequest'
+        messages:
+          type: array
+          description: Időrendben. Az `after` paraméternél csak az újabb üzenetek.
+          items:
+            $ref: '#/components/schemas/PublicMessage'
+
+    StartedChat:
+      type: object
+      required: [chat, visitor_token]
+      properties:
+        chat:
+          $ref: '#/components/schemas/WidgetChat'
+        visitor_token:
+          type: string
+          description: Csak ebben a válaszban jelenik meg.
+
+    ChatEmailRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          examples: [vendeg@example.com]
+        name:
+          type: string
+          maxLength: 120
+
+    FormSubmissionRequest:
+      type: object
+      required: [name, email, subject, message]
+      properties:
+        name:
+          type: string
+          maxLength: 120
+          examples: [Szabó Péter]
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          examples: [vendeg@example.com]
+        subject:
+          type: string
+          maxLength: 200
+          examples: [Kiságy a szobába]
+        message:
+          type: string
+          minLength: 1
+          maxLength: 10000
+          examples: [A jövő heti foglalásunkhoz kérnénk egy kiságyat.]
+        page_url:
+          type: string
+          format: uri
+          maxLength: 2048
+        website:
+          type: string
+          maxLength: 0
+          description: Robotcsapda. A felület elrejti, embernél üres marad.
+
+    FormSubmissionResult:
+      type: object
+      required: [ticket_number, portal_url]
+      properties:
+        ticket_number:
+          type: integer
+          examples: [457]
+        portal_url:
+          type: string
+          format: uri
+          examples: ['https://akos60.inboxpanda.site']
+
+    OtpRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+
+    OtpVerifyRequest:
+      type: object
+      required: [email, code]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        code:
+          type: string
+          pattern: '^[0-9]{6}$'
+          examples: ['482913']
+
+    Customer:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+
+    PortalTicket:
+      type: object
+      required: [number, channel, status, subject, preview, created_at, last_message_at, closed_at]
+      properties:
+        number:
+          type: integer
+        channel:
+          $ref: '#/components/schemas/TicketChannel'
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        subject:
+          type: [string, 'null']
+          description: Űrlapnál a megadott tárgy. Chatnél `null`, a felület a `preview` mezőt mutatja.
+        preview:
+          type: string
+          description: A legutóbbi ügyfélnek látható üzenet első 140 karaktere.
+        created_at:
+          type: string
+          format: date-time
+        last_message_at:
+          type: string
+          format: date-time
+        closed_at:
+          type: [string, 'null']
+          format: date-time
+
+    PortalTicketDetail:
+      allOf:
+        - $ref: '#/components/schemas/PortalTicket'
+        - type: object
+          required: [messages]
+          properties:
+            messages:
+              type: array
+              items:
+                $ref: '#/components/schemas/PublicMessage'
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+        remember:
+          type: boolean
+          default: false
+
+    ResetPasswordRequest:
+      type: object
+      required: [token, email, password, password_confirmation]
+      properties:
+        token:
+          type: string
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+          minLength: 8
+        password_confirmation:
+          type: string
+          format: password
+
+    StaffRole:
+      type: string
+      enum: [admin, agent]
+      description: |
+        - `admin`: beállítja a munkaterületet, meghívja és kezeli a kollégákat, eléri a számlázást, és jegyeket is kezel.
+        - `agent`: a munkaterület jegyeit kezeli.
+
+    StaffMemberStatus:
+      type: string
+      enum: [active, deactivated]
+
+    StaffMemberRef:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        name:
+          type: string
+
+    StaffMember:
+      type: object
+      required: [id, name, email, role, status, created_at, last_active_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        name:
+          type: string
+          examples: [Kovács Anna]
+        email:
+          type: string
+          format: email
+          examples: [recepcio@example.com]
+        role:
+          $ref: '#/components/schemas/StaffRole'
+        status:
+          $ref: '#/components/schemas/StaffMemberStatus'
+        created_at:
+          type: string
+          format: date-time
+        last_active_at:
+          type: [string, 'null']
+          format: date-time
+
+    StaffUser:
+      allOf:
+        - $ref: '#/components/schemas/StaffMember'
+        - type: object
+          required: [workspace]
+          properties:
+            workspace:
+              type: object
+              required: [id, name, subdomain, status]
+              properties:
+                id:
+                  $ref: '#/components/schemas/Ulid'
+                name:
+                  type: string
+                subdomain:
+                  type: string
+                status:
+                  $ref: '#/components/schemas/WorkspaceStatus'
+
+    StaffMemberUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        role:
+          $ref: '#/components/schemas/StaffRole'
+        status:
+          $ref: '#/components/schemas/StaffMemberStatus'
+
+    InvitationStatus:
+      type: string
+      enum: [pending, accepted, expired, revoked]
+
+    Invitation:
+      type: object
+      required: [id, email, role, status, invited_by, expires_at, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        email:
+          type: string
+          format: email
+        role:
+          $ref: '#/components/schemas/StaffRole'
+        status:
+          $ref: '#/components/schemas/InvitationStatus'
+        invited_by:
+          description: A meghívó munkatárs. A tulajdonos automatikus meghívójánál `null`.
+          oneOf:
+            - $ref: '#/components/schemas/StaffMemberRef'
+            - type: 'null'
+        expires_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    NewInvitation:
+      type: object
+      required: [email, role]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        role:
+          $ref: '#/components/schemas/StaffRole'
+
+    InvitationPreview:
+      type: object
+      required: [workspace_name, email, role, expires_at]
+      properties:
+        workspace_name:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          $ref: '#/components/schemas/StaffRole'
+        expires_at:
+          type: string
+          format: date-time
+
+    AcceptInvitationRequest:
+      type: object
+      required: [name, password, password_confirmation]
+      properties:
+        name:
+          type: string
+          maxLength: 120
+        password:
+          type: string
+          format: password
+          minLength: 8
+        password_confirmation:
+          type: string
+          format: password
+
+    TicketCustomer:
+      type: object
+      required: [email, name]
+      properties:
+        email:
+          type: [string, 'null']
+          format: email
+          description: Chatnél `null`, amíg az ügyfél meg nem adja.
+        name:
+          type: [string, 'null']
+
+    Ticket:
+      type: object
+      required:
+        - id
+        - number
+        - channel
+        - status
+        - subject
+        - preview
+        - customer
+        - assignee
+        - email_request
+        - page_url
+        - created_at
+        - updated_at
+        - last_message_at
+        - last_customer_message_at
+        - first_response_at
+        - closed_at
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        number:
+          type: integer
+          examples: [456]
+        channel:
+          $ref: '#/components/schemas/TicketChannel'
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        subject:
+          type: [string, 'null']
+          description: Űrlapnál a megadott tárgy. Chatnél `null`, a felület a `preview` mezőt mutatja.
+        preview:
+          type: string
+          description: A legutóbbi ügyfélnek látható üzenet első 140 karaktere.
+        customer:
+          $ref: '#/components/schemas/TicketCustomer'
+        assignee:
+          oneOf:
+            - $ref: '#/components/schemas/StaffMemberRef'
+            - type: 'null'
+        email_request:
+          description: Chatjegynél az e-mail-cím kérésének állapota, űrlapnál `null`.
+          oneOf:
+            - $ref: '#/components/schemas/EmailRequest'
+            - type: 'null'
+        page_url:
+          type: [string, 'null']
+          format: uri
+          description: Az oldal, ahonnan a megkeresés érkezett.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        last_message_at:
+          type: string
+          format: date-time
+        last_customer_message_at:
+          type: string
+          format: date-time
+        first_response_at:
+          type: [string, 'null']
+          format: date-time
+          description: Az első munkatársi válasz időpontja. Ez zárja le a 10 perces várakozást.
+        closed_at:
+          type: [string, 'null']
+          format: date-time
+
+    TicketUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        status:
+          type: string
+          enum: [open, closed]
+        assignee_id:
+          description: A felelős munkatárs azonosítója, vagy `null` a felelős törléséhez.
+          oneOf:
+            - $ref: '#/components/schemas/Ulid'
+            - type: 'null'
+
+    ReplyDelivery:
+      type: object
+      description: Hová jutott el a munkatársi válasz.
+      required: [chat, email]
+      properties:
+        chat:
+          type: boolean
+          description: Megjelenik-e a chatablakban. Chatjegynél mindig `true`.
+        email:
+          description: Az e-mailes kézbesítés állapota, vagy `null`, ha a jegyhez nem tartozik e-mail-cím.
+          oneOf:
+            - type: object
+              required: [status, sent_at, error]
+              properties:
+                status:
+                  type: string
+                  enum: [queued, sent, failed]
+                sent_at:
+                  type: [string, 'null']
+                  format: date-time
+                error:
+                  type: [string, 'null']
+            - type: 'null'
+
+    TicketMessage:
+      type: object
+      required: [id, type, body, source, author, delivery, created_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        type:
+          type: string
+          enum: [customer, reply, note]
+          description: '`customer`: ügyfélüzenet, `reply`: válasz az ügyfélnek, `note`: belső megjegyzés.'
+        body:
+          type: string
+        source:
+          type: [string, 'null']
+          enum: [chat, form, email, portal, null]
+          description: Ügyfélüzenetnél a beérkezés csatornája, munkatársi üzenetnél `null`.
+        author:
+          type: object
+          required: [type, id, name]
+          properties:
+            type:
+              type: string
+              enum: [customer, staff]
+            id:
+              description: Munkatársnál az azonosítója, ügyfélnél `null`.
+              oneOf:
+                - $ref: '#/components/schemas/Ulid'
+                - type: 'null'
+            name:
+              type: [string, 'null']
+        delivery:
+          description: Csak `reply` típusnál van értéke.
+          oneOf:
+            - $ref: '#/components/schemas/ReplyDelivery'
+            - type: 'null'
+        created_at:
+          type: string
+          format: date-time
+
+    NewTicketMessage:
+      type: object
+      required: [type, body]
+      properties:
+        type:
+          type: string
+          enum: [reply, note]
+        body:
+          type: string
+          minLength: 1
+          maxLength: 10000
+
+    WorkspaceSettings:
+      type: object
+      required:
+        - id
+        - name
+        - subdomain
+        - status
+        - website_url
+        - allowed_origins
+        - chat_greeting
+        - chat_enabled
+        - form_enabled
+        - reply_sender_name
+        - created_at
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        name:
+          type: string
+          examples: [Akos60 Panzió]
+        subdomain:
+          type: string
+          readOnly: true
+          examples: [akos60]
+        status:
+          $ref: '#/components/schemas/WorkspaceStatus'
+        website_url:
+          type: [string, 'null']
+          format: uri
+          examples: ['https://akos60.dev']
+        allowed_origins:
+          type: array
+          readOnly: true
+          description: >-
+            A `website_url` originje és annak `www.` előtagos változata, valamint a vállalkozás saját aldomainje.
+            A widgetvégpontok csak ezekről fogadnak kérést.
+          items:
+            type: string
+          examples:
+            - ['https://akos60.dev', 'https://www.akos60.dev', 'https://akos60.inboxpanda.site']
+        chat_greeting:
+          type: string
+          examples: [Szia! Miben segíthetünk?]
+        chat_enabled:
+          type: boolean
+        form_enabled:
+          type: boolean
+        reply_sender_name:
+          type: string
+          description: A kimenő válaszlevelek feladójának megjelenített neve.
+          examples: [Akos60 Panzió ügyfélszolgálat]
+        created_at:
+          type: string
+          format: date-time
+
+    WorkspaceSettingsUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 120
+        website_url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: Csak `https` séma fogadható el.
+        chat_greeting:
+          type: string
+          minLength: 1
+          maxLength: 500
+        chat_enabled:
+          type: boolean
+        form_enabled:
+          type: boolean
+        reply_sender_name:
+          type: string
+          maxLength: 120
+
+    EmbedGuide:
+      type: object
+      required: [chat_snippet, form_snippet, onboarding]
+      properties:
+        chat_snippet:
+          type: string
+          description: A honlap minden oldalára, a `</body>` elé illesztendő kód.
+          examples: ['<script src="https://akos60.inboxpanda.site/embed/chat.js" defer></script>']
+        form_snippet:
+          type: string
+          description: A kapcsolatfelvételi oldalon az űrlap helyére illesztendő kód.
+          examples: ['<div data-inboxpanda-form></div><script src="https://akos60.inboxpanda.site/embed/form.js" defer></script>']
+        onboarding:
+          type: object
+          required: [completed, steps]
+          properties:
+            completed:
+              type: boolean
+            steps:
+              type: array
+              items:
+                type: object
+                required: [key, done]
+                properties:
+                  key:
+                    type: string
+                    enum: [website_url, chat_greeting, invite_staff, install_chat, install_form]
+                    description: '`install_chat` és `install_form` akkor teljesül, ha a widget először betöltődött egy engedélyezett originről.'
+                  done:
+                    type: boolean
+
+    Billing:
+      type: object
+      required: [workspace_status, subscription]
+      properties:
+        workspace_status:
+          $ref: '#/components/schemas/WorkspaceStatus'
+        subscription:
+          oneOf:
+            - $ref: '#/components/schemas/SubscriptionSummary'
+            - type: 'null'
+
+    SubscriptionSummary:
+      type: object
+      required: [status, billing_interval, current_period_end, cancel_at_period_end]
+      properties:
+        status:
+          type: string
+          enum: [incomplete, incomplete_expired, trialing, active, past_due, canceled, unpaid, paused]
+          description: A Stripe-előfizetés állapota, ahogy a `control-plane` továbbította.
+        billing_interval:
+          type: string
+          enum: [month, year]
+        current_period_end:
+          type: string
+          format: date-time
+        cancel_at_period_end:
+          type: boolean
+
+    BillingPortalSession:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+
+    EmailAddress:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+        name:
+          type: [string, 'null']
+
+    InboundEmail:
+      type: object
+      required: [message_id, from, to, subject, text, received_at]
+      properties:
+        message_id:
+          type: string
+          description: A levél `Message-ID` fejléce. Ez alapján szűri ki a rendszer az ismételt kézbesítést.
+          examples: ['<CAF=abc123@mail.example.com>']
+        in_reply_to:
+          type: [string, 'null']
+        references:
+          type: array
+          items:
+            type: string
+          default: []
+        from:
+          $ref: '#/components/schemas/EmailAddress'
+        to:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/EmailAddress'
+        subject:
+          type: string
+        text:
+          type: string
+          description: A levél szöveges része az idézett előzménnyel együtt.
+        html:
+          type: [string, 'null']
+        received_at:
+          type: string
+          format: date-time
+
+    InboundEmailResult:
+      type: object
+      required: [result, ticket_number, reason]
+      properties:
+        result:
+          type: string
+          enum: [attached, duplicate, ignored]
+        ticket_number:
+          type: [integer, 'null']
+        reason:
+          type: [string, 'null']
+          enum: [unknown_recipient, sender_mismatch, workspace_inactive, null]
+
+    WorkspaceProvisioning:
+      type: object
+      required: [name, subdomain, owner, status, subscription]
+      properties:
+        name:
+          type: string
+          examples: [Akos60 Panzió]
+        subdomain:
+          type: string
+          pattern: '^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$'
+          examples: [akos60]
+        owner:
+          type: object
+          required: [name, email]
+          description: Csak létrehozáskor használt, a meghívó címzettje. Későbbi hívásnál a rendszer figyelmen kívül hagyja.
+          properties:
+            name:
+              type: string
+            email:
+              type: string
+              format: email
+        status:
+          $ref: '#/components/schemas/WorkspaceStatus'
+        subscription:
+          $ref: '#/components/schemas/SubscriptionSummary'
+
+    ProvisionedWorkspace:
+      type: object
+      required: [id, subdomain, status, owner_invitation_sent_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        subdomain:
+          type: string
+        status:
+          $ref: '#/components/schemas/WorkspaceStatus'
+        owner_invitation_sent_at:
+          type: [string, 'null']
+          format: date-time
+
+    UsageDay:
+      type: object
+      required:
+        - workspace_id
+        - date
+        - chat_tickets_created
+        - form_tickets_created
+        - customer_messages
+        - staff_replies
+      properties:
+        workspace_id:
+          $ref: '#/components/schemas/Ulid'
+        date:
+          type: string
+          format: date
+        chat_tickets_created:
+          type: integer
+          minimum: 0
+        form_tickets_created:
+          type: integer
+          minimum: 0
+        customer_messages:
+          type: integer
+          minimum: 0
+        staff_replies:
+          type: integer
+          minimum: 0
+
+    PaginationLinks:
+      type: object
+      required: [first, last, prev, next]
+      properties:
+        first:
+          type: string
+          format: uri
+        last:
+          type: string
+          format: uri
+        prev:
+          type: [string, 'null']
+          format: uri
+        next:
+          type: [string, 'null']
+          format: uri
+
+    PaginationMeta:
+      type: object
+      required: [current_page, from, last_page, per_page, to, total]
+      properties:
+        current_page:
+          type: integer
+        from:
+          type: [integer, 'null']
+        last_page:
+          type: integer
+        per_page:
+          type: integer
+        to:
+          type: [integer, 'null']
+        total:
+          type: integer
+
+    Error:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+        code:
+          type: string
+          description: Géppel feldolgozható hibakód üzleti hibáknál.
+
+    ValidationError:
+      type: object
+      required: [message, errors]
+      properties:
+        message:
+          type: string
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+          examples:
+            - email: [The email field must be a valid email address.]
