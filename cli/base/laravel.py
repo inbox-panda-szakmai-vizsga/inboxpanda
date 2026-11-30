@@ -1,11 +1,13 @@
 import shutil
 from pathlib import Path
+from string import Template
 from typing import Annotated
 
 import typer
 
+from config import DEPLOYMENT_DIR
 from services import envfile
-from services.laravel import LaravelService
+from services.laravel import LaravelService, generate_app_key
 from ._base import ComponentBase, ProjectBase, passthrough
 
 
@@ -32,6 +34,19 @@ class LaravelBase(ComponentBase):
         if not envfile.read(env_path).get("APP_KEY"):
             self.service.artisan(["key:generate"], deps=False)
 
+    def setup_prod_env(self, domain: str) -> None:
+        """Create deployment/<plane>.prod.env, the env_file compose.prod.yml gives this plane, for `repo prod-env`."""
+        path = DEPLOYMENT_DIR / f"{self.folder.name}.prod.env"
+        if path.exists():
+            self.console(f"deployment/{path.name} already there, leaving it as it is")
+        else:
+            template = Template((DEPLOYMENT_DIR / f"{path.name}.example").read_text(encoding="utf-8"))
+            envfile.create(path, template.safe_substitute(DOMAIN=domain))
+            self.console(f"created deployment/{path.name}")
+        if not envfile.read(path).get("APP_KEY"):
+            envfile.update(path, {"APP_KEY": generate_app_key()})
+            self.console(f"generated APP_KEY in deployment/{path.name}")
+
     def run_tests(self, args: list[str] | None = None) -> int:
         return self.service.artisan(["test", *(args or [])], deps=False, env=self.service.test_env(), check=False)
 
@@ -52,10 +67,18 @@ class LaravelBase(ComponentBase):
         self,
         fresh: Annotated[bool, typer.Option(help="Drop every table first (not in PROD).")] = False,
         seed: Annotated[bool, typer.Option(help="Run the seeders afterwards.")] = False,
+        cli: Annotated[bool, typer.Option(help="Bypass any prompts and run anyways.")] = False,
     ):
         """Run the database migrations."""
         if fresh:
             self.require_env("DEV", "STAGING", action="drop every table")
+        args = []
+
+        if seed:
+            args.append("--seed")
+        if cli:
+            args.extend(("--force", "--no-interaction"))
+        
         self.service.artisan(["migrate:fresh" if fresh else "migrate", *(["--seed"] if seed else [])])
 
     def seed_command(self):

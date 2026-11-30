@@ -1,0 +1,25 @@
+# VCS / editors
+.git
+.gitignore
+.idea
+.vscode
+.claude
+
+# Secrets and local env
+.env
+.env.*
+!.env.example
+
+# Installed or built inside the image
+node_modules
+.nuxt
+.output
+.data
+.cache
+.nitro
+dist
+
+# Misc
+*.log
+README.md
+Dockerfile

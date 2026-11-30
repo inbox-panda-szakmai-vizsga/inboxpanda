@@ -1,0 +1,21 @@
+# VCS / editors
+.git
+.gitignore
+.idea
+.vscode
+.claude
+
+# Local env overrides. Vite bakes the committed .env / .env.production into
+# the build, so those stay in the context.
+*.local
+
+# Installed or built inside the image
+node_modules
+dist
+dist-ssr
+.cache
+
+# Misc
+*.log
+README.md
+Dockerfile

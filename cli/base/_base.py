@@ -41,7 +41,7 @@ class BaseTyper(Typer):
     def require_env(self, *allowed: Environment, action: str) -> None:
         """Stop destructive commands outside the environments they are meant for."""
         if self.env not in allowed:
-            echo("repo", f"Refusing to {action} with ENVIRONMENT={self.env} (allowed: {', '.join(allowed)}).", err=True)
+            echo("repo", f"Refusing to {action} with INBOXPANDA_ENVIRONMENT={self.env} (allowed: {', '.join(allowed)}).", err=True)
             raise typer.Exit(1)
 
 

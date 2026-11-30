@@ -1,0 +1,66 @@
+# Dev override for the tenant stack: tenant-plane, tenant-queue, tenant-site.
+# Source is bind-mounted, so code changes apply without rebuilding. Containers
+# run as your host user so files they write (storage/, .nuxt/, logs) stay
+# owned by you.
+#
+# Relative paths resolve from deployment/ (the project directory), not dev/.
+
+x-dev-user: &dev-user "${HOST_UID:-1000}:${HOST_GID:-1000}"
+
+x-plane-dev-env: &plane-dev-env
+  APP_ENV: local
+  APP_DEBUG: "true"
+
+services:
+  tenant-plane:
+    # Apache must switch to a user that has a passwd entry, so add one for
+    # your uid before starting it.
+    command: >-
+      sh -c 'id -u dev >/dev/null 2>&1 ||
+      echo "dev:x:${HOST_UID:-1000}:${HOST_GID:-1000}::/tmp:/usr/sbin/nologin" >> /etc/passwd;
+      exec apache2-foreground'
+    environment:
+      <<: *plane-dev-env
+      APACHE_RUN_USER: dev
+      APACHE_RUN_GROUP: "#${HOST_GID:-1000}"
+    volumes:
+      - ../tenant-plane:/var/www/html
+    ports:
+      - "127.0.0.1:8002:80"
+
+  tenant-queue:
+    # queue:listen reloads the code for every job.
+    command: php artisan queue:listen --tries=3
+    user: *dev-user
+    environment: *plane-dev-env
+    volumes:
+      - ../tenant-plane:/var/www/html
+
+  tenant-site:
+    # The production image only holds the built .output, so dev runs plain
+    # Node on the mounted source (uses your host node_modules).
+    build: !reset null
+    image: node:24-slim
+    user: *dev-user
+    working_dir: /app
+    command: npm run dev -- --host 0.0.0.0 --port 3000
+    environment:
+      NODE_ENV: development
+    volumes:
+      - ../tenant-site:/app
+    ports:
+      - "127.0.0.1:3002:3000"
+
+  # Also published by dev/compose.control.yml; Compose merges the duplicates,
+  # so either file works on its own.
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  mailpit:
+    ports:
+      - "127.0.0.1:8025:8025"

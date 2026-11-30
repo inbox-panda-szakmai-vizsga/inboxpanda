@@ -1,4 +1,4 @@
-"""docker compose for the stack in deployment/, using the compose files of the current ENVIRONMENT."""
+"""docker compose for the stack in deployment/, using the compose files of the current INBOXPANDA_ENVIRONMENT."""
 
 import json
 import os
@@ -16,7 +16,7 @@ Env = dict[str, str] | None
 
 COMPOSE_FILES: dict[Environment, list[str]] = {
     "DEV": ["compose.yml", "dev/compose.control.yml", "dev/compose.tenant.yml", "dev/compose.demo.yml"],
-    "STAGING": ["compose.yml", "compose.prod.yml"],
+    "STAGING": ["compose.yml", "compose.prod.yml", "compose.staging.yml"],
     "PROD": ["compose.yml", "compose.prod.yml"],
 }
 

@@ -1,0 +1,46 @@
+
+x-staging: &staging
+  pull_policy: missing
+
+x-control-plane-build: &control-plane-build
+  context: ../control-plane
+  dockerfile: ../deployment/laravel.Dockerfile
+
+x-tenant-plane-build: &tenant-plane-build
+  context: ../tenant-plane
+  dockerfile: ../deployment/laravel.Dockerfile
+
+services:
+  control-plane:
+    <<: *staging
+    build: *control-plane-build
+
+  control-queue:
+    <<: *staging
+    build: *control-plane-build
+
+  control-site:
+    <<: *staging
+    build:
+      context: ../control-site
+      dockerfile: ../deployment/nuxt.Dockerfile
+
+  tenant-plane:
+    <<: *staging
+    build: *tenant-plane-build
+
+  tenant-queue:
+    <<: *staging
+    build: *tenant-plane-build
+
+  tenant-site:
+    <<: *staging
+    build:
+      context: ../tenant-site
+      dockerfile: ../deployment/nuxt.Dockerfile
+
+  demo-site:
+    <<: *staging
+    build:
+      context: ../demo-site
+      dockerfile: ../deployment/vite.Dockerfile

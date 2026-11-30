@@ -1,0 +1,138 @@
+name: inboxpanda
+
+x-laravel-env: &laravel-env
+  DB_CONNECTION: pgsql
+  DB_HOST: postgres
+  DB_PORT: 5432
+  DB_USERNAME: ${DB_USERNAME:-inboxpanda}
+  DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in deployment/.env}
+  REDIS_CLIENT: phpredis
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  QUEUE_CONNECTION: redis
+  CACHE_STORE: redis
+  MAIL_MAILER: smtp
+  MAIL_HOST: mailpit
+  MAIL_PORT: 1025
+
+x-laravel: &laravel
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    mailpit:
+      condition: service_started
+
+x-control-plane-image: &control-plane-image
+  build:
+    context: ../control-plane
+    dockerfile: ../deployment/laravel.Dockerfile
+  image: ghcr.io/inbox-panda-szakmai-vizsga/control-plane:${IMAGE_TAG:-latest}
+
+x-tenant-plane-image: &tenant-plane-image
+  build:
+    context: ../tenant-plane
+    dockerfile: ../deployment/laravel.Dockerfile
+  image: ghcr.io/inbox-panda-szakmai-vizsga/tenant-plane:${IMAGE_TAG:-latest}
+
+x-control-env: &control-env
+  <<: *laravel-env
+  DB_DATABASE: ${CONTROL_DB_DATABASE:-control}
+  REDIS_PREFIX: control-
+
+x-tenant-env: &tenant-env
+  <<: *laravel-env
+  DB_DATABASE: ${TENANT_DB_DATABASE:-tenant}
+  REDIS_PREFIX: tenant-
+
+services:
+  control-plane:
+    <<: [*laravel, *control-plane-image]
+    environment: *control-env
+    networks: [backend, frontend]
+
+  control-queue:
+    <<: [*laravel, *control-plane-image]
+    command: php artisan queue:work --sleep=3 --tries=3 --max-time=3600
+    environment: *control-env
+    networks: [backend]
+
+  control-site:
+    build:
+      context: ../control-site
+      dockerfile: ../deployment/nuxt.Dockerfile
+    image: ghcr.io/inbox-panda-szakmai-vizsga/control-site:${IMAGE_TAG:-latest}
+    depends_on: [control-plane]
+    networks: [frontend]
+
+  tenant-plane:
+    <<: [*laravel, *tenant-plane-image]
+    environment: *tenant-env
+    networks: [backend, frontend]
+
+  tenant-queue:
+    <<: [*laravel, *tenant-plane-image]
+    command: php artisan queue:work --sleep=3 --tries=3 --max-time=3600
+    environment: *tenant-env
+    networks: [backend]
+
+  tenant-site:
+    build:
+      context: ../tenant-site
+      dockerfile: ../deployment/nuxt.Dockerfile
+    image: ghcr.io/inbox-panda-szakmai-vizsga/tenant-site:${IMAGE_TAG:-latest}
+    depends_on: [tenant-plane]
+    networks: [frontend]
+
+  demo-site:
+    build:
+      context: ../demo-site
+      dockerfile: ../deployment/vite.Dockerfile
+    image: ghcr.io/inbox-panda-szakmai-vizsga/demo-site:${IMAGE_TAG:-latest}
+    networks: [frontend]
+
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ${DB_USERNAME:-inboxpanda}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in deployment/.env}
+      POSTGRES_DB: ${CONTROL_DB_DATABASE:-control}
+      TENANT_DB_DATABASE: ${TENANT_DB_DATABASE:-tenant}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  redis:
+    image: redis:8-alpine
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  mailpit:
+    image: axllent/mailpit:v1
+    environment:
+      MP_DATABASE: /data/mailpit.db
+    volumes:
+      - mailpit_data:/data
+    networks: [backend]
+
+networks:
+  backend:
+  frontend:
+
+volumes:
+  postgres_data:
+  redis_data:
+  mailpit_data:

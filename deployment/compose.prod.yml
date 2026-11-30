@@ -1,0 +1,150 @@
+# Env files: `repo prod-env` (with INBOXPANDA_ENVIRONMENT=STAGING or PROD)
+# creates deployment/.env, control-plane.prod.env and tenant-plane.prod.env
+# from their .example templates, with generated secrets.
+#
+# One-time Cloudflare setup per environment (Zero Trust dashboard):
+#   1. Create a tunnel, put its token in CLOUDFLARE_TUNNEL_TOKEN.
+#   2. Add the public hostnames ${DOMAIN}, *.${DOMAIN} and
+#      inboxpanda-demo.akos60.dev (the demo site; its zone must be in the same
+#      Cloudflare account), all pointing to http://traefik:80.
+#   3. The dashboard doesn't create DNS for the wildcard: add a proxied CNAME
+#      `*` → <tunnel-id>.cfargotunnel.com by hand.
+#   4. Protect mail.${DOMAIN} with a Cloudflare Access application; Mailpit
+#      itself has no login.
+# `mail` must stay a reserved subdomain that tenants can't sign up with.
+
+# `build: !reset null` must sit on each service: !reset doesn't survive a
+# YAML merge (<<). Staging layers compose.staging.yml on top, which adds the
+# builds back for images that can't be found.
+x-prod: &prod
+  pull_policy: always
+  restart: unless-stopped
+
+x-plane-prod-env: &plane-prod-env
+  APP_ENV: production
+  APP_DEBUG: "false"
+
+services:
+  control-plane:
+    <<: *prod
+    build: !reset null
+    env_file: control-plane.prod.env
+    environment: *plane-prod-env
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.control-plane.entrypoints: web
+      traefik.http.routers.control-plane.rule: 'Host(`${DOMAIN}`) && (PathPrefix(`/api`) || PathPrefix(`/sanctum`))'
+      traefik.http.services.control-plane.loadbalancer.server.port: "80"
+
+  control-queue:
+    <<: *prod
+    build: !reset null
+    env_file: control-plane.prod.env
+    environment: *plane-prod-env
+
+  control-site:
+    <<: *prod
+    build: !reset null
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.control-site.entrypoints: web
+      traefik.http.routers.control-site.rule: 'Host(`${DOMAIN}`)'
+      traefik.http.services.control-site.loadbalancer.server.port: "3000"
+
+  tenant-plane:
+    <<: *prod
+    build: !reset null
+    env_file: tenant-plane.prod.env
+    environment: *plane-prod-env
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.tenant-plane.entrypoints: web
+      traefik.http.routers.tenant-plane.rule: 'HostRegexp(`^[a-z0-9-]+\.${DOMAIN}$$`) && (PathPrefix(`/api`) || PathPrefix(`/sanctum`))'
+      traefik.http.services.tenant-plane.loadbalancer.server.port: "80"
+
+  tenant-queue:
+    <<: *prod
+    build: !reset null
+    env_file: tenant-plane.prod.env
+    environment: *plane-prod-env
+
+  tenant-site:
+    <<: *prod
+    build: !reset null
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.tenant-site.entrypoints: web
+      traefik.http.routers.tenant-site.rule: 'HostRegexp(`^[a-z0-9-]+\.${DOMAIN}$$`)'
+      traefik.http.services.tenant-site.loadbalancer.server.port: "3000"
+
+  demo-site:
+    <<: *prod
+    build: !reset null
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.demo-site.entrypoints: web
+      traefik.http.routers.demo-site.rule: 'Host(`inboxpanda-demo.akos60.dev`)'
+      # Above the tenant routers, in case ${DOMAIN} is ever akos60.dev.
+      traefik.http.routers.demo-site.priority: "1000"
+      traefik.http.services.demo-site.loadbalancer.server.port: "80"
+
+  postgres:
+    restart: unless-stopped
+
+  redis:
+    restart: unless-stopped
+
+  mailpit:
+    restart: unless-stopped
+    networks: [backend, frontend]
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.mailpit.entrypoints: web
+      traefik.http.routers.mailpit.rule: 'Host(`mail.${DOMAIN}`)'
+      # Above the tenant routers, whose HostRegexp also matches mail.${DOMAIN}.
+      traefik.http.routers.mailpit.priority: "1000"
+      traefik.http.services.mailpit.loadbalancer.server.port: "8025"
+
+  traefik:
+    <<: *prod
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=inboxpanda_frontend
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.forwardedheaders.insecure=true
+      - --ping=true
+      - --accesslog=true
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in deployment/.env}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.internal-deny.entrypoints: web
+      traefik.http.routers.internal-deny.rule: 'PathPrefix(`/api/v1/internal`)'
+      traefik.http.routers.internal-deny.priority: "2000"
+      traefik.http.routers.internal-deny.middlewares: internal-deny
+      traefik.http.routers.internal-deny.service: noop@internal
+      traefik.http.middlewares.internal-deny.ipallowlist.sourcerange: 127.0.0.1/32
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [edge, frontend]
+
+  cloudflared:
+    <<: *prod
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in deployment/.env}
+    depends_on:
+      traefik:
+        condition: service_healthy
+    networks: [edge]
+
+networks:
+  edge:
