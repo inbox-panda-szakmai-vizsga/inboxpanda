@@ -3,20 +3,31 @@
   "extends": ["config:recommended"],
 
   "timezone": "Europe/Budapest",
+  "schedule": ["* 8 * * *"],
+
+  "description": "Follow the repo's conventional commits: `chore(deps): update ...` on `chore/deps-*` branches",
+  "semanticCommits": "enabled",
+  "semanticCommitType": "chore",
+  "semanticCommitScope": "deps",
+  "branchPrefix": "chore/deps-",
 
   "packageRules": [
     {
-      "description": "Automerge minor and patch updates",
-      "matchUpdateTypes": ["minor", "patch"],
-      "automerge": true
+      "description": "Every update is a chore (config:recommended would make production dependencies `fix`), so the commit type always matches the chore/ branch",
+      "matchPackageNames": ["*"],
+      "semanticCommitType": "chore"
     },
     {
-      "description": "Batch all major updates into one daily PR",
+      "description": "Batch all minor and patch updates into one daily PR, squash-merged once CI passes",
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "non-major dependencies",
+      "automerge": true,
+      "automergeStrategy": "squash"
+    },
+    {
+      "description": "Batch all major updates into one daily PR for manual review",
       "matchUpdateTypes": ["major"],
-      "groupName": "All major updates",
-      "groupSlug": "all-major-updates",
-      "separateMajorMinor": false,
-      "schedule": ["* 8 * * *"]
+      "groupName": "dependencies"
     }
   ]
 }
