@@ -1,12 +1,12 @@
 from base.project import BaseProject
-from cli.base.laravel import LaravelBase
-from cli.base.vue import VueBase
+from base.laravel import LaravelBase
+from base.vue import VueBase
+from config import ROOT
 
 
 class TenantProject(BaseProject):
-    def __init__(self,**kw):
-        self.vue = VueBase()
-        self.laravel = LaravelBase()
-        super().__init__(name="tenant", vue=vue, laravel=laravel, **kw)
-        self.demo = VueBase(name="demo")
-        self.add_typer(self.demo)
+    def __init__(self, **kw):
+        self.vue = VueBase(parent=self, folder=ROOT / "tenant-site")
+        self.laravel = LaravelBase(parent=self, folder=ROOT / "tenant-plane")
+        self.demo = VueBase(name="demo", parent=self, folder=ROOT / "demo-site")
+        super().__init__(name="tenant", sub_components=[self.vue, self.laravel, self.demo], **kw)

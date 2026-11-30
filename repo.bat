@@ -1,9 +1,8 @@
-
 @echo off
 setlocal
 
-set "VENV_DIR=cli\.venv"
-set "PYTHON=python"
+set "ROOT=%~dp0"
+set "VENV_DIR=%ROOT%cli\.venv"
 
 REM Check if virtual environment exists
 if not exist "%VENV_DIR%\Scripts\python.exe" (
@@ -37,10 +36,11 @@ if not exist "%VENV_DIR%\Scripts\python.exe" (
 
     REM 5. Install dependencies
     echo Installing CLI dependencies...
-    "%VENV_DIR%\Scripts\python.exe" -m pip install -r cli\requirements.txt
+    "%VENV_DIR%\Scripts\python.exe" -m pip install -r "%ROOT%cli\requirements.txt"
     if errorlevel 1 exit /b 1
 )
 
-REM 6. Execute CLI and forward all arguments
-"%VENV_DIR%\Scripts\python.exe" cli %*
+REM 6. Execute CLI and forward all arguments (the first one is the program name)
+set "FROM_CLI=1"
+"%VENV_DIR%\Scripts\python.exe" "%ROOT%cli" "%~n0" %*
 exit /b %ERRORLEVEL%
