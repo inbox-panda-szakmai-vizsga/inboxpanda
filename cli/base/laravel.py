@@ -68,18 +68,20 @@ class LaravelBase(ComponentBase):
         fresh: Annotated[bool, typer.Option(help="Drop every table first (not in PROD).")] = False,
         seed: Annotated[bool, typer.Option(help="Run the seeders afterwards.")] = False,
         cli: Annotated[bool, typer.Option(help="Bypass any prompts and run anyways.")] = False,
+        force: Annotated[bool, typer.Option(help="Allow running --fresh in PROD")] = False
     ):
         """Run the database migrations."""
-        if fresh:
+        if fresh and not force:
             self.require_env("DEV", "STAGING", action="drop every table")
-        args = []
+
+        args = ["migrate:fresh" if fresh else "migrate"]
 
         if seed:
             args.append("--seed")
         if cli:
             args.extend(("--force", "--no-interaction"))
-        
-        self.service.artisan(["migrate:fresh" if fresh else "migrate", *(["--seed"] if seed else [])])
+
+        self.service.artisan(args)
 
     def seed_command(self):
         """Run the database seeders."""
