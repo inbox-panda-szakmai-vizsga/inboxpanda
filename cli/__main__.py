@@ -79,6 +79,9 @@ class CLI(BaseTyper):
                 values |= {"HOST_UID": str(os.getuid()), "HOST_GID": str(os.getgid())}
             envfile.update(env_path, values)
             echo("deployment", "created .env with a random DB_PASSWORD")
+        if not envfile.read(env_path).get("INTERNAL_AUTH_KEY"):
+            envfile.update(env_path, {"INTERNAL_AUTH_KEY": secrets.token_urlsafe(32)})
+            echo("deployment", "generated INTERNAL_AUTH_KEY in .env")
 
         for plane in self.planes:
             plane.setup()
@@ -103,6 +106,8 @@ class CLI(BaseTyper):
         values: dict[str, str] = {}
         if created:
             values["DB_PASSWORD"] = secrets.token_urlsafe(24)
+        if not current.get("INTERNAL_AUTH_KEY"):
+            values["INTERNAL_AUTH_KEY"] = secrets.token_urlsafe(32)
         if created or not current.get("DOMAIN"):
             values["DOMAIN"] = typer.prompt(
                 "Domain (tenants get its subdomains)", default=current.get("DOMAIN") or None, value_proc=_domain

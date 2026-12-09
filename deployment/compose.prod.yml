@@ -1,21 +1,4 @@
-# Env files: `repo prod-env` (with INBOXPANDA_ENVIRONMENT=STAGING or PROD)
-# creates deployment/.env, control-plane.prod.env and tenant-plane.prod.env
-# from their .example templates, with generated secrets.
-#
-# One-time Cloudflare setup per environment (Zero Trust dashboard):
-#   1. Create a tunnel, put its token in CLOUDFLARE_TUNNEL_TOKEN.
-#   2. Add the public hostnames ${DOMAIN}, *.${DOMAIN} and
-#      inboxpanda-demo.akos60.dev (the demo site; its zone must be in the same
-#      Cloudflare account), all pointing to http://traefik:80.
-#   3. The dashboard doesn't create DNS for the wildcard: add a proxied CNAME
-#      `*` → <tunnel-id>.cfargotunnel.com by hand.
-#   4. Protect mail.${DOMAIN} with a Cloudflare Access application; Mailpit
-#      itself has no login.
-# `mail` must stay a reserved subdomain that tenants can't sign up with.
 
-# `build: !reset null` must sit on each service: !reset doesn't survive a
-# YAML merge (<<). Staging layers compose.staging.yml on top, which adds the
-# builds back for images that can't be found.
 x-prod: &prod
   pull_policy: always
   restart: unless-stopped

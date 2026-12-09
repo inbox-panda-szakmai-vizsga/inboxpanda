@@ -7,6 +7,16 @@ Az InboxPanda több vállalkozást kiszolgáló, előfizetéses ügyfélszolgál
 - Minden commit és branch név angol legyen.
 - Minden commit és branch kövesse a [conventional commits](https://www.conventionalcommits.org) specifikációt.
 - Commit üzenetben, branch névben, stb. sehol sem szerepelhet AI-eszköz vagy modell neve.
+- CSAK azt csináld, ami explicit kérve lett. Ha valami részlet nem egyértelmű, prompt-al kérdezz rá.
+- A stack fix, ne feltételezz jövő beli változásokat. Pl.: Nem kell mindennek működnie SQLite-ban, mivel kizárólag PostgreSQL-re fejlesztünk.
+- MINDIG kövesdd a Laravel konvenciókat. Ha a felhasználó olyat kér ami nem felel meg a konvenciónak, akkor lérdezz rá.
+- Mindig nézdd meg hogy a releváns docker containerek futnak-e, és ha nem: emlékeztesdd a felhasználót.
+- Soha ne reverteld a formatter/linter által formázott kódot.
+- Tervezésnél inspirációnak ezeket tudod használni:
+    - https://developers.whmcs.com/
+    - https://www.plain.com/docs/graphql
+    - https://docs.crisp.chat/references/rest-api/v1/
+
 
 ## Melyik komponenshez tartozik a feladat?
 

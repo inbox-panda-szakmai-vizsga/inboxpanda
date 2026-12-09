@@ -6,6 +6,7 @@ x-laravel-env: &laravel-env
   DB_PORT: 5432
   DB_USERNAME: ${DB_USERNAME:-inboxpanda}
   DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in deployment/.env}
+  INTERNAL_AUTH_KEY: ${INTERNAL_AUTH_KEY:?Set INTERNAL_AUTH_KEY in deployment/.env}
   REDIS_CLIENT: phpredis
   REDIS_HOST: redis
   REDIS_PORT: 6379
