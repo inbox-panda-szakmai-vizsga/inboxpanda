@@ -1,6 +1,6 @@
 
 # Dev override for demo-site: the Vite dev server on the mounted source
-# (uses your host node_modules) instead of the built nginx image.
+# instead of the built nginx image.
 #
 # Relative paths resolve from deployment/ (the project directory), not dev/.
 
@@ -10,10 +10,19 @@ services:
     image: node:24-slim
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     working_dir: /app
-    command: npm run dev -- --host 0.0.0.0 --port 5173 --strictPort
+    # TODO: Remove the `npm ci` step and the /app/node_modules tmpfs once
+    # development moves into WSL. The host's node_modules only holds Windows
+    # native binaries (lightningcss, @tailwindcss/oxide, rolldown), so the
+    # Linux container installs its own copy.
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5173 --strictPort"
     environment:
       NODE_ENV: development
+      # TODO: Remove once development moves into WSL. File-change events
+      # don't reach the container from a Windows bind mount, so Vite polls.
+      VITE_USE_POLLING: "true"
     volumes:
       - ../demo-site:/app
+    tmpfs:
+      - /app/node_modules:exec,uid=${HOST_UID:-1000},gid=${HOST_GID:-1000}
     ports:
       - "127.0.0.1:5173:5173"

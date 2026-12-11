@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with Inkscape (http://www.inkscape.org/) -->
+
+<svg
+   width="52.58503mm"
+   height="39.304596mm"
+   viewBox="0 0 52.58503 39.304596"
+   version="1.1"
+   id="svg1"
+   inkscape:version="1.4.2 (f4327f4, 2025-05-13)"
+   sodipodi:docname="chat.svg"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <sodipodi:namedview
+     id="namedview1"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:document-units="mm"
+     inkscape:zoom="1.5233586"
+     inkscape:cx="143.43307"
+     inkscape:cy="40.0431"
+     inkscape:window-width="1141"
+     inkscape:window-height="1048"
+     inkscape:window-x="-7"
+     inkscape:window-y="1080"
+     inkscape:window-maximized="0"
+     inkscape:current-layer="layer1" />
+  <defs
+     id="defs1" />
+  <g
+     inkscape:label="Réteg 1"
+     inkscape:groupmode="layer"
+     id="layer1"
+     transform="translate(-54.926302,-67.084216)">
+    <rect
+       style="fill:#000000;stroke-width:0.0898057;stroke-linecap:round;stroke-linejoin:round;paint-order:markers fill stroke"
+       id="rect2-8"
+       width="25.070925"
+       height="1.6399938"
+       x="65.196274"
+       y="86.086624"
+       ry="0.81999689"
+       rx="0" />
+    <path
+       id="rect1"
+       style="fill:none;stroke:#000000;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:none;stroke-opacity:1;paint-order:markers fill stroke"
+       d="m 61.136837,68.084216 c -2.886632,0 -5.210535,2.323903 -5.210535,5.210535 V 94.13689 c 0,2.886631 2.323903,5.210534 5.210535,5.210534 h 3.161047 l -2.334741,6.041496 11.726933,-6.041496 h 27.610714 c 2.88664,0 5.21054,-2.323903 5.21054,-5.210534 V 73.294751 c 0,-2.886632 -2.3239,-5.210535 -5.21054,-5.210535 z" />
+    <rect
+       style="fill:#000000;fill-opacity:1;stroke:none;stroke-width:0.0177791;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:none;stroke-opacity:1;paint-order:markers fill stroke"
+       id="rect2"
+       width="31.844608"
+       height="1.5531516"
+       x="65.141914"
+       y="78.984055"
+       ry="0.7765758"
+       rx="0" />
+  </g>
+</svg>
