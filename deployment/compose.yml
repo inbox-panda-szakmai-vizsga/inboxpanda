@@ -93,7 +93,7 @@ services:
     networks: [frontend]
 
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: ${DB_USERNAME:-inboxpanda}
       POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in deployment/.env}
