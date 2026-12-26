@@ -4,7 +4,7 @@ namespace Database\Seeders;
 
 use Illuminate\Database\Seeder;
 
-class CustomerOTPSeeder extends Seeder
+class CustomerOtpSeeder extends Seeder
 {
     /**
      * Run the database seeds.

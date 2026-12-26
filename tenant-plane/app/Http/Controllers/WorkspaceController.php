@@ -7,7 +7,6 @@ use App\Models\Workspace;
 
 class WorkspaceController extends Controller
 {
-
     // GET one, GET all, POST (internal), DELETE (internal), PATCH
 
     /**

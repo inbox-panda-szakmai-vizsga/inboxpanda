@@ -7,8 +7,9 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Uri;
 
-#[Fillable(['subdomain', 'subscription_id', 'settings'])]
+#[Fillable(['subdomain', 'subscription_id', 'name', 'settings'])]
 class Workspace extends Model
 {
     /** @use HasFactory<WorkspaceFactory> */
@@ -28,6 +29,20 @@ class Workspace extends Model
     }
 
     /**
+     * Build a URL on the workspace's subdomain. Based on the configured
+     * application URL, because queued jobs have no request to take a host from.
+     */
+    public function url(string $path = '/'): string
+    {
+        $appUrl = Uri::of(config('app.url'));
+
+        return $appUrl
+            ->withHost("{$this->subdomain}.{$appUrl->host()}")
+            ->withPath($path)
+            ->value();
+    }
+
+    /**
      * @return HasMany<User, $this>
      */
     public function users(): HasMany
@@ -44,11 +59,11 @@ class Workspace extends Model
     }
 
     /**
-     * @return HasMany<CustomerOTP, $this>
+     * @return HasMany<CustomerOtp, $this>
      */
     public function customerOtps(): HasMany
     {
-        return $this->hasMany(CustomerOTP::class);
+        return $this->hasMany(CustomerOtp::class);
     }
 
     /**

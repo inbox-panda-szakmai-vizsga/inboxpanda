@@ -18,7 +18,9 @@ class WorkspaceFactory extends Factory
     public function definition(): array
     {
         return [
-            //
+            'subdomain' => fake()->unique()->bothify('workspace-####'),
+            'subscription_id' => fake()->unique()->numberBetween(1000, 999999),
+            'settings' => [],
         ];
     }
 }

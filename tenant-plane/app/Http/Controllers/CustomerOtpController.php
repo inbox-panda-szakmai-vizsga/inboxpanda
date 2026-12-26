@@ -2,11 +2,11 @@
 
 namespace App\Http\Controllers;
 
-use App\Http\Requests\StoreCustomerOTPRequest;
-use App\Http\Requests\UpdateCustomerOTPRequest;
-use App\Models\CustomerOTP;
+use App\Http\Requests\StoreCustomerOtpRequest;
+use App\Http\Requests\UpdateCustomerOtpRequest;
+use App\Models\CustomerOtp;
 
-class CustomerOTPController extends Controller
+class CustomerOtpController extends Controller
 {
     /**
      * Display a listing of the resource.
@@ -19,7 +19,7 @@ class CustomerOTPController extends Controller
     /**
      * Store a newly created resource in storage.
      */
-    public function store(StoreCustomerOTPRequest $request)
+    public function store(StoreCustomerOtpRequest $request)
     {
         //
     }
@@ -27,7 +27,7 @@ class CustomerOTPController extends Controller
     /**
      * Display the specified resource.
      */
-    public function show(CustomerOTP $customerOtp)
+    public function show(CustomerOtp $customerOtp)
     {
         //
     }
@@ -35,7 +35,7 @@ class CustomerOTPController extends Controller
     /**
      * Update the specified resource in storage.
      */
-    public function update(UpdateCustomerOTPRequest $request, CustomerOTP $customerOtp)
+    public function update(UpdateCustomerOtpRequest $request, CustomerOtp $customerOtp)
     {
         //
     }
@@ -43,7 +43,7 @@ class CustomerOTPController extends Controller
     /**
      * Remove the specified resource from storage.
      */
-    public function destroy(CustomerOTP $customerOtp)
+    public function destroy(CustomerOtp $customerOtp)
     {
         //
     }

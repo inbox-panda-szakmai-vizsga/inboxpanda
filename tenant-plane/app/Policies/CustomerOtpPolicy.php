@@ -2,10 +2,10 @@
 
 namespace App\Policies;
 
-use App\Models\CustomerOTP;
+use App\Models\CustomerOtp;
 use App\Models\User;
 
-class CustomerOTPPolicy
+class CustomerOtpPolicy
 {
     /**
      * Determine whether the user can view any models.
@@ -18,7 +18,7 @@ class CustomerOTPPolicy
     /**
      * Determine whether the user can view the model.
      */
-    public function view(User $user, CustomerOTP $customerOtp): bool
+    public function view(User $user, CustomerOtp $customerOtp): bool
     {
         return false;
     }
@@ -34,7 +34,7 @@ class CustomerOTPPolicy
     /**
      * Determine whether the user can update the model.
      */
-    public function update(User $user, CustomerOTP $customerOtp): bool
+    public function update(User $user, CustomerOtp $customerOtp): bool
     {
         return false;
     }
@@ -42,7 +42,7 @@ class CustomerOTPPolicy
     /**
      * Determine whether the user can delete the model.
      */
-    public function delete(User $user, CustomerOTP $customerOtp): bool
+    public function delete(User $user, CustomerOtp $customerOtp): bool
     {
         return false;
     }
@@ -50,7 +50,7 @@ class CustomerOTPPolicy
     /**
      * Determine whether the user can restore the model.
      */
-    public function restore(User $user, CustomerOTP $customerOtp): bool
+    public function restore(User $user, CustomerOtp $customerOtp): bool
     {
         return false;
     }
@@ -58,7 +58,7 @@ class CustomerOTPPolicy
     /**
      * Determine whether the user can permanently delete the model.
      */
-    public function forceDelete(User $user, CustomerOTP $customerOtp): bool
+    public function forceDelete(User $user, CustomerOtp $customerOtp): bool
     {
         return false;
     }

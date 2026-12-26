@@ -14,7 +14,7 @@ return new class extends Migration
         Schema::create('invitations', function (Blueprint $table) {
             $table->id();
             $table->foreignId('workspace_id')->index()->constrained();
-            $table->foreignId('inviter_id')->index()->constrained('users');
+            $table->foreignId('inviter_id')->nullable()->index()->constrained('users');
             $table->string('email');
             $table->stringArray('roles', 50);
             $table->char('token_hash', 64)->unique();
