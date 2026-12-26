@@ -45,6 +45,21 @@ Amikor a Stripe visszaigazolja az első sikeres fizetést, az InboxPanda automat
 
 A beágyazható elemek és a munkatársi PWA Vue-ra épülnek. Az üzenetek és a vállalkozások adatai PostgreSQL-be kerülnek.
 
+## Helyi fejlesztői környezet
+
+A `./repo up` paranccsal elindított szolgáltatások a saját gépről az alábbi címeken érhetők el. A `8000`-es port a `deployment/.env` fájl `HTTP_PORT` változójával módosítható.
+
+| Szolgáltatás | Cím | Megjegyzés |
+| --- | --- | --- |
+| `control-site` | `http://localhost:8000` | Nyilvános oldal és üzemeltetői felület. |
+| `control-plane` | `http://localhost:8000/api` | Az üzemeltetői API. |
+| `tenant-site` | `http://[vallalkozas].localhost:8000` | A `[vallalkozas]` a munkaterület aldomainje. |
+| `tenant-plane` | `http://[vallalkozas].localhost:8000/api/v1` | Csak létező munkaterület aldomainjén válaszol, különben 404-es hibát ad. |
+| Mailpit | `http://mail.localhost:8000` | Itt olvashatók a fejlesztés közben kiküldött e-mailek. |
+| `demo-site` | `http://localhost:5173` | Egy előfizető vállalkozás honlapját helyettesíti, ezért külön porton fut. |
+| PostgreSQL | `localhost:5432` | Adatbázisok: `control` és `tenant`. A belépési adatok a `deployment/.env` fájl `DB_USERNAME` és `DB_PASSWORD` változóiban vannak. |
+| Redis | `localhost:6379` | Jelszó nélkül érhető el. |
+
 ## Projektdokumentáció
 
 | Mappa | Tartalom |

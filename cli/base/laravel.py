@@ -1,3 +1,4 @@
+import json
 import shutil
 from pathlib import Path
 from string import Template
@@ -24,15 +25,35 @@ class LaravelBase(ComponentBase):
     def compose_services(self) -> list[str]:
         return [self.folder.name, self.queue]
 
-    def setup(self) -> None:
+    def setup(self, recreate_env: bool, skip_deps: bool) -> None:
         """First-run steps for `repo setup` that don't need the database."""
         env_path = self.folder / ".env"
-        if not env_path.exists():
+
+        if recreate_env or not env_path.exists():
             shutil.copy(self.folder / ".env.example", env_path)
             self.console("created .env from .env.example")
-        self.service.composer(["install"])
+
+        if not skip_deps:
+            self.service.composer(["install"])
+
         if not envfile.read(env_path).get("APP_KEY"):
             self.service.artisan(["key:generate"], deps=False)
+
+    def refresh_model_helpers(self) -> None:
+        """Regenerate _ide_helper_models.php, the @property docblocks editors autocomplete model attributes from.
+
+        Only in DEV and only for planes that require barryvdh/laravel-ide-helper. A failure is reported but
+        doesn't fail the command that triggered it: the migration or make:model already went through.
+        """
+        if self.env != "DEV" or not self.has_ide_helper:
+            return
+        if self.service.artisan(["ide-helper:models", "--nowrite"], check=False):
+            self.console("couldn't refresh the model helpers, run `artisan ide-helper:models --nowrite` to see why", err=True)
+
+    @property
+    def has_ide_helper(self) -> bool:
+        composer = json.loads((self.folder / "composer.json").read_text(encoding="utf-8"))
+        return "barryvdh/laravel-ide-helper" in composer.get("require-dev", {})
 
     def setup_prod_env(self, domain: str) -> None:
         """Create deployment/<plane>.prod.env, the env_file compose.prod.yml gives this plane, for `repo prod-env`."""
@@ -57,6 +78,8 @@ class LaravelBase(ComponentBase):
     def artisan_command(self, ctx: typer.Context):
         """php artisan in the container, e.g. `artisan make:model Ticket -m`."""
         self.service.artisan(ctx.args)
+        if ctx.args and ctx.args[0].startswith(("migrate", "make:model")):
+            self.refresh_model_helpers()
 
     @passthrough
     def composer_command(self, ctx: typer.Context):
@@ -82,6 +105,7 @@ class LaravelBase(ComponentBase):
             args.extend(("--force", "--no-interaction"))
 
         self.service.artisan(args)
+        self.refresh_model_helpers()
 
     def seed_command(self):
         """Run the database seeders."""

@@ -53,9 +53,10 @@ class LogKwargs(TypedDict): ...
 
 
 class ProjectBase(BaseTyper):
-    def __init__(self, *, name: str | None = Default(None), **kw):
+    def __init__(self, *, parent: BaseTyper, name: str | None = Default(None)):
         self.name = name
-        super().__init__(name=name, **kw)
+        self.parent = parent
+        super().__init__(name=name)
 
     def console(self, child: "ComponentBase", message: str, **kwargs: Unpack[ConsoleKwargs]):
         echo(child.folder.name or "N/A", message, **kwargs)

@@ -1,0 +1,35 @@
+# Dev reverse proxy: one origin for everything, routed by host and path like in
+# compose.prod.yml. The routers are the labels in compose.{control,tenant}.yml.
+#
+#   http://localhost:8000             control-site  (/api, /sanctum: control-plane)
+#   http://<tenant>.localhost:8000    tenant-site   (/api, /sanctum: tenant-plane)
+#   http://mail.localhost:8000        mailpit
+#
+# Unlike prod, /api/v1/internal is reachable here, so it can be tried by hand.
+# demo-site stays on its own port: it stands in for a customer's own website.
+
+services:
+  traefik:
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=${COMPOSE_PROJECT_NAME}_frontend
+      # One-off `compose run` containers copy the labels but serve nothing.
+      - --providers.docker.constraints=Label(`com.docker.compose.oneoff`, `False`)
+      - --entrypoints.web.address=:80
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8000}:80"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [frontend]
+
+  mailpit:
+    networks: [backend, frontend]
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.mailpit.entrypoints: web
+      traefik.http.routers.mailpit.rule: 'Host(`mail.localhost`)'
+      # Above the tenant routers, whose HostRegexp also matches mail.localhost.
+      traefik.http.routers.mailpit.priority: "1000"
+      traefik.http.services.mailpit.loadbalancer.server.port: "8025"

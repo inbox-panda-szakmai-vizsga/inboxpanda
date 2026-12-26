@@ -62,7 +62,7 @@ servers:
       tenant:
         default: akos60
         description: Az előfizető vállalkozás aldomainje.
-  - url: http://{tenant}.localhost:8001/api/v1
+  - url: http://{tenant}.localhost:8000/api/v1
     description: Helyi fejlesztés. A böngészők a `*.localhost` aldomaineket a saját gépre oldják fel.
     variables:
       tenant:
@@ -315,7 +315,7 @@ paths:
         variables:
           tenant:
             default: akos60
-      - url: http://{tenant}.localhost:8001
+      - url: http://{tenant}.localhost:8000
         variables:
           tenant:
             default: akos60
@@ -1290,7 +1290,7 @@ paths:
     servers:
       - url: https://hooks.inboxpanda.site/api/v1
         description: Munkaterülettől független nyilvános hoszt a szolgáltatói webhookoknak.
-      - url: http://localhost:8001/api/v1
+      - url: http://localhost:8000/api/v1
         description: Helyi fejlesztés
     post:
       tags: [Bejövő e-mail]
@@ -1335,7 +1335,7 @@ paths:
     servers:
       - url: http://tenant-plane.internal/api/v1
         description: Belső hálózat
-      - url: http://localhost:8001/api/v1
+      - url: http://localhost:8000/api/v1
         description: Helyi fejlesztés
     parameters:
       - name: workspace
@@ -1397,7 +1397,7 @@ paths:
     servers:
       - url: http://tenant-plane.internal/api/v1
         description: Belső hálózat
-      - url: http://localhost:8001/api/v1
+      - url: http://localhost:8000/api/v1
         description: Helyi fejlesztés
     get:
       tags: [Belső API]
