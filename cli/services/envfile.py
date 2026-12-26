@@ -2,6 +2,9 @@
 
 import os
 from pathlib import Path
+from datetime import datetime
+
+UPDATED_AT_PREFIX = "# Last updated at:"
 
 
 def read(path: Path) -> dict[str, str]:
@@ -29,11 +32,15 @@ def create(path: Path, text: str) -> None:
 
 def update(path: Path, values: dict[str, str]) -> None:
     """Set each key in place, appending the ones the file doesn't have yet."""
-    lines = path.read_text(encoding="utf-8").splitlines()
+
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.startswith(UPDATED_AT_PREFIX)]
+
     pending = dict(values)
     for i, line in enumerate(lines):
         key = line.split("=", 1)[0].strip()
         if "=" in line and not line.lstrip().startswith("#") and key in pending:
             lines[i] = f"{key}={pending.pop(key)}"
     lines += [f"{key}={value}" for key, value in pending.items()]
+
+    lines.append(f"\n{UPDATED_AT_PREFIX} {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

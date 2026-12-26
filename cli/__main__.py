@@ -28,8 +28,8 @@ if not os.environ.get("FROM_CLI"):
     print("You need to run this script using the dedicated entrypoint!")
     exit(0)
 
+cwd = Path(os.getcwd()).parts[-1]
 executor = Path(sys.argv.pop(1))
-
 Targets = Annotated[
     list[str] | None,
     typer.Argument(help="Projects (control, tenant) or compose services. All of them when omitted.", show_default=False),
@@ -39,10 +39,10 @@ Targets = Annotated[
 class CLI(BaseTyper):
     def __init__(self):
         super().__init__(name=executor.name)
-        self.control = ControlProject()
-        self.tenant = TenantProject()
+        self.control = ControlProject(self)
+        self.tenant = TenantProject(self)
 
-        self.ci = CICommands(control=self.control, tenant=self.tenant)
+        self.ci = CICommands(parent=self, control=self.control, tenant=self.tenant)
         self.add_typer(self.ci)
     
         self.projects: list[BaseProject] = [self.control, self.tenant]
@@ -64,13 +64,17 @@ class CLI(BaseTyper):
 
     def setup_command(
         self,
-        reinstall: Annotated[bool, typer.Option(help="Run npm ci even where node_modules already exists.")] = False,
+        force: Annotated[bool, typer.Option("--force-recreate", help="Re-generate all .env files, containers and volumes.")] = False,
+        skip_deps: Annotated[bool, typer.Option("--skip-deps", help="Skip creating vendor/ and node_modules/")] = False,
     ):
         """First-time setup: env files, dependencies, app keys, databases, migrations. Safe to re-run."""
         self.require_env("DEV", action="run the dev setup")
+        if force:
+            self.compose("kill")
+            self.compose("down", "-v")
 
         env_path = DEPLOYMENT_DIR / ".env"
-        if env_path.exists():
+        if env_path.exists() and not force:
             echo("deployment", ".env already there, leaving it as it is")
         else:
             shutil.copy(DEPLOYMENT_DIR / ".env.example", env_path)
@@ -83,15 +87,21 @@ class CLI(BaseTyper):
             envfile.update(env_path, {"INTERNAL_AUTH_KEY": secrets.token_urlsafe(32)})
             echo("deployment", "generated INTERNAL_AUTH_KEY in .env")
 
+
         for plane in self.planes:
-            plane.setup()
+            plane.setup(force, skip_deps)
+
+        self._doctor_internal(setup=True)
+
         for site in self.sites:
-            site.setup(reinstall)
+            site.setup(skip_deps)
         for plane in self.planes:
             plane.service.ensure_database()
             plane.service.artisan(["migrate"])
+            plane.refresh_model_helpers()
 
-        echo("repo", f"Setup done. Start the stack with `{executor.name} up`.")
+        self.compose("up", "-d", *self.services(None))
+        echo("repo", f"Setup done.")
 
     def prod_env_command(self):
         """Create deployment/.env and the planes' *.prod.env files, generating the secrets. Keeps values already set."""
@@ -135,7 +145,7 @@ class CLI(BaseTyper):
         detach: Annotated[bool, typer.Option("--detach", "-d", help="Run in the background.")] = True,
     ):
         """Start the stack, or only the given projects/services."""
-        self.compose("up", *(["--detach"] if detach else []), *self.services(targets))
+        self.compose("up", *(["-d"] if detach else []), *self.services(targets))
 
     def down_command(
         self,
@@ -144,7 +154,7 @@ class CLI(BaseTyper):
         """Stop and remove the stack's containers."""
         if volumes:
             self.require_env("DEV", "STAGING", action="delete the volumes")
-            typer.confirm("Delete the postgres, redis and mailpit volumes with all their data?", abort=True)
+            typer.confirm("Delete the postgres, redis and mailpit volumes with all their data?", default=True, abort=True)
         self.compose("down", *(["--volumes"] if volumes else []))
 
     def ps_command(self):
@@ -177,7 +187,7 @@ class CLI(BaseTyper):
         """Delete the postgres volume and start over: init scripts and migrations run again."""
         self.require_env("DEV", "STAGING", action="delete the database volume")
         if not yes:
-            typer.confirm("Delete every database in the postgres volume?", abort=True)
+            typer.confirm("Delete every database in the postgres volume?", default=True, abort=True)
 
         volume = self.compose.config["volumes"]["postgres_data"]["name"]
         self.compose("rm", "--stop", "--force", "postgres")
@@ -187,9 +197,13 @@ class CLI(BaseTyper):
             for plane in self.planes:
                 plane.service.ensure_database()
                 plane.service.artisan(["migrate"])
+                plane.refresh_model_helpers()
 
     def doctor_command(self):
         """Check the tools, env files and ports the dev stack needs."""
+        self._doctor_internal()
+
+    def _doctor_internal(self, setup: bool = False):
         problems = 0
 
         def check(ok: object, label: str, hint: str = "") -> bool:
@@ -207,24 +221,27 @@ class CLI(BaseTyper):
         docker = docker and check(succeeds("docker", "info"), "docker daemon reachable", "start Docker")
         env = check((DEPLOYMENT_DIR / ".env").exists(), "deployment/.env", f"run `{executor.name} setup`")
 
-        for plane in self.planes:
-            name = plane.folder.name
-            check((plane.folder / "vendor").exists(), f"{name}/vendor", f"run `{executor.name} setup`")
-            check(envfile.read(plane.folder / ".env").get("APP_KEY"), f"{name}/.env with APP_KEY", f"run `{executor.name} setup`")
-        for site in self.sites:
-            name = site.folder.name
-            check((site.folder / "node_modules").exists(), f"{name}/node_modules", f"run `{executor.name} setup`")
+        if not setup:
+            for plane in self.planes:
+                name = plane.folder.name
+                check((plane.folder / "vendor").exists(), f"{name}/vendor", f"run `{executor.name} setup`")
+                check(envfile.read(plane.folder / ".env").get("APP_KEY"), f"{name}/.env with APP_KEY", f"run `{executor.name} setup`")
+            for site in self.sites:
+                name = site.folder.name
+                check((site.folder / "node_modules").exists(), f"{name}/node_modules", f"run `{executor.name} setup`")
 
         if docker and env:
-            running = self.compose.running_services()
+            # The config is resolved with deployment/.env, so ports set there (HTTP_PORT) are the ones checked.
+            own_ports = self.compose.published_ports()
             for service, definition in self.compose.config["services"].items():
                 for port in definition.get("ports", []):
                     published = int(port["published"])
-                    free = service in running or _port_free(port.get("host_ip") or "0.0.0.0", published)
-                    check(free, f"port {published} free for {service}", "stop whatever is listening on it")
-
+                    free = published in own_ports or _port_free(port.get("host_ip") or "0.0.0.0", published)
+                    check(free, f"port {published} free for {service}", "stop whatever is listening on it, or change the port if deployment/.env sets it")
+        
         if problems:
             raise typer.Exit(1)
+
 
     def debug_command(self):
         self.require_env("STAGING", action="debug")
@@ -242,10 +259,26 @@ def _port_free(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
             sock.bind((host, port))
+        except PermissionError:
+            # Ports below 1024 need root to bind, but the Docker daemon can: see if anything answers instead.
+            return sock.connect_ex(("127.0.0.1" if host == "0.0.0.0" else host, port)) != 0
         except OSError:
             return False
     return True
 
 
 if __name__ == "__main__":
-    CLI()(prog_name=executor.name)
+    cli = CLI()
+    if "--root" not in sys.argv:
+        if len(sys.argv) > 1 and sys.argv[1] == "root":
+            sys.argv.pop(1)
+        else:
+            if "-" in cwd:
+                project = cwd.split("-")[0]
+                if project in [p.name for p in cli.projects] and project not in sys.argv:
+                    sys.argv.insert(1, project)
+    else:
+        sys.argv.remove("--root")
+        
+    cli(prog_name=executor.name)
+

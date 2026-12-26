@@ -6,6 +6,7 @@ x-prod: &prod
 x-plane-prod-env: &plane-prod-env
   APP_ENV: production
   APP_DEBUG: "false"
+  APP_URL: ${APP_URL:-https://${DOMAIN}} # set by the CLI
 
 services:
   control-plane:
@@ -38,7 +39,10 @@ services:
     <<: *prod
     build: !reset null
     env_file: tenant-plane.prod.env
-    environment: *plane-prod-env
+    environment: 
+      <<: *plane-prod-env
+      SANCTUM_STATEFUL_DOMAINS: "*.${DOMAIN}"
+
     labels:
       traefik.enable: "true"
       traefik.http.routers.tenant-plane.entrypoints: web

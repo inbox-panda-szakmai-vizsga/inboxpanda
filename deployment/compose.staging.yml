@@ -10,6 +10,9 @@ x-tenant-plane-build: &tenant-plane-build
   context: ../tenant-plane
   dockerfile: ../deployment/laravel.Dockerfile
 
+x-tenant-plane-env: &tenant-plane-env
+  APP_ENV: staging
+
 services:
   control-plane:
     <<: *staging
@@ -28,10 +31,12 @@ services:
   tenant-plane:
     <<: *staging
     build: *tenant-plane-build
+    environment: *tenant-plane-env
 
   tenant-queue:
     <<: *staging
     build: *tenant-plane-build
+    environment: *tenant-plane-env
 
   tenant-site:
     <<: *staging

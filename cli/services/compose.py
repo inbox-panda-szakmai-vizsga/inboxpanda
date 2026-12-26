@@ -15,7 +15,13 @@ Env = dict[str, str] | None
 """Extra environment variables for a command run inside a container."""
 
 COMPOSE_FILES: dict[Environment, list[str]] = {
-    "DEV": ["compose.yml", "dev/compose.control.yml", "dev/compose.tenant.yml", "dev/compose.demo.yml"],
+    "DEV": [
+        "compose.yml",
+        "dev/compose.traefik.yml",
+        "dev/compose.control.yml",
+        "dev/compose.tenant.yml",
+        "dev/compose.demo.yml",
+    ],
     "STAGING": ["compose.yml", "compose.prod.yml", "compose.staging.yml"],
     "PROD": ["compose.yml", "compose.prod.yml"],
 }
@@ -37,12 +43,26 @@ class ComposeService:
         files = [arg for file in COMPOSE_FILES[self.env] for arg in ("-f", str(DEPLOYMENT_DIR / file))]
         return ["docker", "compose", "--project-directory", str(DEPLOYMENT_DIR), *files]
 
+    @property
+    def variables(self) -> dict[str, str]:
+        """DOMAIN and APP_URL for the compose files' ${…}; these win over deployment/.env.
+
+        DEV is always on localhost. STAGING and PROD take DOMAIN from deployment/.env; when it's missing
+        there, nothing is set and compose reports it.
+        """
+        env = envfile.read(DEPLOYMENT_DIR / ".env") | os.environ
+        if self.env == "DEV":
+            return {"DOMAIN": "localhost", "APP_URL": f"http://localhost:{env.get('HTTP_PORT') or 8000}"}
+        if domain := env.get("DOMAIN"):
+            return {"DOMAIN": domain, "APP_URL": f"https://{domain}"}
+        return {}
+
     def __call__(self, *args: str, check: bool = True) -> int:
         """`docker compose <args>` in the foreground. Exits the CLI on failure when `check` is set."""
-        return _checked(process.run([*self.command, *args], DEPLOYMENT_DIR), check)
+        return _checked(process.run([*self.command, *args], DEPLOYMENT_DIR, self.variables), check)
 
     def capture(self, *args: str) -> str:
-        result = process.capture([*self.command, *args], DEPLOYMENT_DIR)
+        result = process.capture([*self.command, *args], DEPLOYMENT_DIR, self.variables)
         if result.returncode:
             typer.secho(result.stderr.strip(), fg=typer.colors.RED, err=True)
             raise typer.Exit(result.returncode)
@@ -58,6 +78,11 @@ class ComposeService:
 
     def running_services(self) -> set[str]:
         return set(self.capture("ps", "--services", "--status", "running").split())
+
+    def published_ports(self) -> set[int]:
+        """Host ports the running containers hold right now, which may differ from the config until the next `up`."""
+        containers = [json.loads(line) for line in self.capture("ps", "--format", "json").splitlines() if line]
+        return {port["PublishedPort"] for c in containers for port in c.get("Publishers") or [] if port["PublishedPort"]}
 
     def ensure_running(self, service: str) -> None:
         if service not in self.running_services():
