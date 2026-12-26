@@ -11,12 +11,16 @@ class VueBase(ComponentBase):
         super().__init__(name=name, parent=parent, folder=folder)
         self.service = VueService(self)
 
-    def setup(self, reinstall: bool = False) -> None:
+    def setup(self, skip_dependencies: bool = False) -> None:
         """First-run step for `repo setup`."""
-        if reinstall or not (self.folder / "node_modules").exists():
-            self.service.install()
+        if skip_dependencies:
+            return
+
+        if (self.folder / "node_modules").exists():
+            self.console("node_modules already there, skipping npm ci")
         else:
-            self.console("node_modules already there, skipping npm ci (--reinstall forces it)")
+            self.service.install()
+
 
     def run_tests(self, args: list[str] | None = None) -> int:
         return self.service.script("test")

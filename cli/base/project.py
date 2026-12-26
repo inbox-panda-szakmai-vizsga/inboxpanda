@@ -3,22 +3,24 @@ from typing import Annotated, Literal
 import typer
 from typer.models import Default
 
-from ._base import ComponentBase, ProjectBase, echo
+from ._base import ComponentBase, ProjectBase, echo, BaseTyper
 
 
 class BaseProject(ProjectBase):
     def __init__(
         self,
+        parent: BaseTyper,
         *,
         name: str | None = Default(None),
         sub_components: list[ComponentBase],
-        **kw,
     ):
-        super().__init__(name=name, **kw)
+        super().__init__(name=name, parent=parent)
         self.components = sub_components
+        self.parent = parent
 
         for component in sub_components:
             self.add_typer(component)
+        
 
     @property
     def compose_services(self) -> list[str]:
