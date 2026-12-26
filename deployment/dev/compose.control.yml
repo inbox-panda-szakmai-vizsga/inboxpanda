@@ -10,6 +10,7 @@ x-dev-user: &dev-user "${HOST_UID:-1000}:${HOST_GID:-1000}"
 x-plane-dev-env: &plane-dev-env
   APP_ENV: local
   APP_DEBUG: "true"
+  APP_URL: ${APP_URL:-http://localhost:${HTTP_PORT:-8000}} # set by the CLI
 
 services:
   control-plane:
@@ -25,8 +26,13 @@ services:
       APACHE_RUN_GROUP: "#${HOST_GID:-1000}"
     volumes:
       - ../control-plane:/var/www/html
-    ports:
-      - "127.0.0.1:8001:80"
+    # Started along with this service, so `control up`/`tenant up` are reachable too.
+    depends_on: [traefik]
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.control-plane.entrypoints: web
+      traefik.http.routers.control-plane.rule: 'Host(`localhost`) && (PathPrefix(`/api`) || PathPrefix(`/sanctum`))'
+      traefik.http.services.control-plane.loadbalancer.server.port: "80"
 
   control-queue:
     # queue:listen reloads the code for every job.
@@ -48,8 +54,13 @@ services:
       NODE_ENV: development
     volumes:
       - ../control-site:/app
-    ports:
-      - "127.0.0.1:3001:3000"
+    # Started along with this service, so `control up`/`tenant up` are reachable too.
+    depends_on: [traefik]
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.control-site.entrypoints: web
+      traefik.http.routers.control-site.rule: 'Host(`localhost`)'
+      traefik.http.services.control-site.loadbalancer.server.port: "3000"
 
   # Also published by dev/compose.tenant.yml; Compose merges the duplicates,
   # so either file works on its own.
@@ -60,7 +71,3 @@ services:
   redis:
     ports:
       - "127.0.0.1:6379:6379"
-
-  mailpit:
-    ports:
-      - "127.0.0.1:8025:8025"
