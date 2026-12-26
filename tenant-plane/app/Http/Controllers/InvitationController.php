@@ -3,8 +3,8 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\StoreInvitationRequest;
-use App\Http\Requests\UpdateInvitationRequest;
 use App\Models\Invitation;
+use App\Models\Workspace;
 
 class InvitationController extends Controller
 {
@@ -19,25 +19,11 @@ class InvitationController extends Controller
     /**
      * Store a newly created resource in storage.
      */
-    public function store(StoreInvitationRequest $request)
+    public function store(StoreInvitationRequest $request, Workspace $workspace)
     {
-        //
-    }
-
-    /**
-     * Display the specified resource.
-     */
-    public function show(Invitation $invitation)
-    {
-        //
-    }
-
-    /**
-     * Update the specified resource in storage.
-     */
-    public function update(UpdateInvitationRequest $request, Invitation $invitation)
-    {
-        //
+        $validated = $request->validated();
+        [$invitation, $token] = Invitation::generate($validated['email'], $validated['roles'], $workspace, $request->user('staff'));
+        $invitation->send($token);
     }
 
     /**

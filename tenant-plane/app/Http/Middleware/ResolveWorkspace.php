@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Models\Customer;
 use App\Models\User;
 use App\Models\Workspace;
 use Closure;
@@ -10,8 +11,8 @@ use Symfony\Component\HttpFoundation\Response;
 
 /**
  * Resolves the workspace addressed by the `{tenant}` subdomain, binds it into
- * the container as the current {@see Workspace}, and rejects staff members of
- * other workspaces. Must run after authentication on staff routes.
+ * the container as the current {@see Workspace}, and rejects staff members and
+ * customers of other workspaces. Must run after authentication on protected routes.
  */
 class ResolveWorkspace
 {
@@ -28,7 +29,7 @@ class ResolveWorkspace
 
         $user = $request->user();
 
-        abort_if($user instanceof User && $user->workspace_id !== $workspace->id, 403);
+        abort_if(($user instanceof User || $user instanceof Customer) && $user->workspace_id !== $workspace->id, 403);
 
         app()->instance(Workspace::class, $workspace);
 
